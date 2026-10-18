@@ -26,6 +26,7 @@ from dataclasses import dataclass
 from typing import Any, Sequence
 
 from .base import geo_to_offset, offset_to_geo
+from .geofence import segments_meet
 
 DEFAULT_STANDOFF_M = 30.0  # Canadian basic operations: more than 30 m horizontally from bystanders, never over them
 MIN_STANDOFF_M = 10.0  # the configurable floor: the standoff can be made larger, never removed
@@ -69,6 +70,41 @@ def nearest(origin: tuple[float, float], areas: Sequence[PersonArea], lat: float
         if distance < best:
             best, which = distance, area
     return best, which
+
+
+def segment_distance_to_area_m(origin: tuple[float, float], area: PersonArea, start: tuple[float, float], end: tuple[float, float]) -> float:
+    """Closest horizontal approach of the straight path start-end to where the person may be
+    (0 when the path crosses the area), computed exactly, not by sampling."""
+    a, b = geo_to_offset(origin, *start), geo_to_offset(origin, *end)
+    if area.point is not None:
+        return max(0.0, _point_segment(geo_to_offset(origin, *area.point), a, b) - area.radius_m)
+    corners = [geo_to_offset(origin, *corner) for corner in area.polygon]
+    if len(corners) < 3:
+        return math.inf
+    if _polygon_distance(a, corners) == 0 or _polygon_distance(b, corners) == 0:
+        return 0.0
+    for index in range(len(corners)):
+        if segments_meet(a, b, corners[index], corners[(index + 1) % len(corners)]):
+            return 0.0
+    return min(min(_point_segment(corner, a, b) for corner in corners), _polygon_distance(a, corners), _polygon_distance(b, corners))
+
+
+def path_nearest(origin: tuple[float, float], areas: Sequence[PersonArea], start: tuple[float, float],
+                 end: tuple[float, float]) -> tuple[float, PersonArea | None]:
+    best, which = math.inf, None
+    for area in areas:
+        distance = segment_distance_to_area_m(origin, area, start, end)
+        if distance < best:
+            best, which = distance, area
+    return best, which
+
+
+def _point_segment(point: tuple[float, float], a: tuple[float, float], b: tuple[float, float]) -> float:
+    (x, y), (ax, ay), (bx, by) = point, a, b
+    dx, dy = bx - ax, by - ay
+    length2 = dx * dx + dy * dy
+    t = 0.0 if length2 == 0 else max(0.0, min(1.0, ((x - ax) * dx + (y - ay) * dy) / length2))
+    return math.hypot(x - ax - t * dx, y - ay - t * dy)
 
 
 def station_for(home: tuple[float, float], target: tuple[float, float], areas: Sequence[PersonArea], standoff_m: float,

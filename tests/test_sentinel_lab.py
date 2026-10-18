@@ -234,5 +234,108 @@ class LabRunTests(unittest.TestCase):
         self.assertEqual(verdict([{"found": 0, "of": 0, "false": 0}], base), "insufficient_labels")
 
 
+def yolox_load(data_dir: Path, json_file: str, name: str = "") -> list[dict]:
+    """The field access of YOLOX's COCODataset (yolox/data/datasets/coco.py) without pycocotools:
+    annotations/<json_file>, getAnnIds(iscrowd=False), image width/height, bbox clean-up with
+    area > 0, class index from the sorted category ids, and the image path."""
+    data = json.loads((data_dir / "annotations" / json_file).read_text(encoding="utf-8"))
+    class_ids = sorted(category["id"] for category in data["categories"])
+    out = []
+    for image in data["images"]:
+        width, height = image["width"], image["height"]
+        objects = []
+        for obj in (a for a in data["annotations"] if a["image_id"] == image["id"] and a["iscrowd"] == False):  # noqa: E712
+            x1, y1 = max(0, obj["bbox"][0]), max(0, obj["bbox"][1])
+            x2, y2 = min(width, x1 + max(0, obj["bbox"][2])), min(height, y1 + max(0, obj["bbox"][3]))
+            if obj["area"] > 0 and x2 >= x1 and y2 >= y1:
+                objects.append([x1, y1, x2, y2, class_ids.index(obj["category_id"])])
+        path = data_dir / name / image["file_name"]
+        out.append({"path": path, "exists": path.is_file(), "size": (width, height), "boxes": objects})
+    return out
+
+
+@unittest.skipIf(cv2 is None, "OpenCV not installed")
+class TrainingExportTests(unittest.TestCase):
+    """F13: the export is standard COCO that the YOLOX loader reads. Synthetic run, no training."""
+
+    def setUp(self):
+        self.folder = tempfile.TemporaryDirectory()
+        self.storage = Path(self.folder.name)
+        run = self.storage / "lab" / "runs" / "run1"
+        (run / "frames").mkdir(parents=True)
+        cv2.imwrite(str(run / "frames" / "00001.jpg"), np.zeros((360, 640, 3), np.uint8))  # frames are stored scaled: 640x360
+        clip = {"id": "clip1", "title": "Synthetic", "source": "public", "licence": "CC0", "commercial_training": True, "split": "validation"}
+        (run / "run.json").write_text(json.dumps({"id": "run1", "state": "done", "clip": clip, "profile": "fake"}), encoding="utf-8")
+        frame = {"n": 1, "t": 0.1, "dets": [{"label": "person", "cls": "person", "conf": 0.9, "bbox": [0.25, 0.5, 0.1, 0.2]},
+                                            {"label": "car", "cls": "vehicle", "conf": 0.8, "bbox": [0.95, 0.9, 0.2, 0.2]},
+                                            {"label": "person", "cls": "person", "conf": 0.7, "bbox": [0.0, 0.0, 0.05, 0.05]}]}
+        (run / "frames.jsonl").write_text(json.dumps(frame) + "\n", encoding="utf-8")
+        corrections = [{"kind": "false_positive", "frame": 1, "detection": 2},
+                       {"kind": "missed", "frame": 1, "bbox": [0.5, 0.1, 0.05, 0.1], "label": "dog"},
+                       {"kind": "missed", "frame": 1, "bbox": [0.7, 0.1, 0.05, 0.1], "label": "vehicle"}]  # a MegaDetector label: no COCO id
+        (run / "corrections.jsonl").write_text("".join(json.dumps(c) + "\n" for c in corrections), encoding="utf-8")
+
+    def tearDown(self):
+        self.folder.cleanup()
+
+    def export(self):
+        from sentinel.training import examples
+
+        out = self.storage / "export"
+        return out, examples.collect(self.storage, out, purpose="training")
+
+    def test_pixel_boxes_sizes_areas_and_official_category_ids(self):
+        out, manifest = self.export()
+        data = json.loads((out / "coco_validation.json").read_text(encoding="utf-8"))
+        [image] = data["images"]
+        self.assertEqual((image["width"], image["height"]), (640, 360))
+        boxes = {a["category_id"]: a for a in data["annotations"]}
+        self.assertEqual(boxes[1]["bbox"], [160.0, 180.0, 64.0, 72.0])  # person: 0.25*640, 0.5*360, 0.1*640, 0.2*360
+        self.assertEqual(boxes[1]["area"], 4608.0)
+        self.assertEqual(boxes[3]["bbox"], [608.0, 324.0, 32.0, 36.0], "car clipped to the image")
+        self.assertEqual(boxes[18]["bbox"], [320.0, 36.0, 32.0, 36.0], "the owner's dog box, COCO id 18")
+        self.assertEqual(len(data["annotations"]), 3, "the rejected detection and the non-COCO label are left out")
+        self.assertTrue(all(a["iscrowd"] == 0 for a in data["annotations"]))
+        self.assertEqual({c["id"]: c["name"] for c in data["categories"]}[18], "dog")
+        self.assertEqual(len(data["categories"]), 80)
+        self.assertEqual(manifest["coco_format"]["left_out"], {"label not in COCO: vehicle": 1})
+        from sentinel.training.finetune import check
+
+        self.assertEqual(check(out)["problems"], [])
+
+    def test_the_yolox_loader_reads_it_as_is(self):
+        out, _ = self.export()
+        [record] = yolox_load(out, "coco_validation.json")
+        self.assertTrue(record["exists"])
+        self.assertEqual(record["size"], (640, 360))
+        from sentinel.coco import COCO80
+
+        self.assertEqual(sorted((COCO80[box[4]], box[:4]) for box in record["boxes"]),
+                         [("car", [608.0, 324.0, 640.0, 360.0]), ("dog", [320.0, 36.0, 352.0, 72.0]), ("person", [160.0, 180.0, 224.0, 252.0])],
+                         "class index from sorted COCO ids = the detector's coco80 label index")
+
+    def test_invalid_exports_are_never_reported_valid(self):
+        from sentinel.training.finetune import check
+
+        out, _ = self.export()
+        path = out / "coco_validation.json"
+        good = json.loads(path.read_text(encoding="utf-8"))
+        legacy = {"images": [{k: v for k, v in good["images"][0].items() if k not in ("width", "height")}],
+                  "annotations": [{k: v for k, v in a.items() if k not in ("bbox", "area", "iscrowd")} for a in good["annotations"]],
+                  "categories": [{"id": 1, "name": "person"}]}
+        broken = {
+            "an export from before the fix": legacy,
+            "a size that does not match the file": good | {"images": [good["images"][0] | {"width": 1280, "height": 720}]},
+            "a box outside the image": good | {"annotations": [good["annotations"][0] | {"bbox": [600, 300, 100, 100], "area": 10000}]},
+            "a wrong area": good | {"annotations": [good["annotations"][0] | {"area": 1.0}]},
+            "renumbered categories": good | {"categories": [{"id": 1, "name": "dog"}] + good["categories"][1:]},
+        }
+        for what, data in broken.items():
+            with self.subTest(what):
+                path.write_text(json.dumps(data), encoding="utf-8")
+                result = check(out)
+                self.assertFalse(result["ok"], result)
+
+
 if __name__ == "__main__":
     unittest.main()

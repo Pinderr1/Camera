@@ -82,6 +82,48 @@ def assess_activity(observation: dict[str, Any], *, zones: dict[str, dict[str, A
             "recommended_action": "include_in_summary" if classification == "unusual" else "log_only"}
 
 
+def people_seen_together(events: list[dict[str, Any]], people: list[str]) -> int:
+    """The most people certainly present at once: the largest number of person subjects
+    whose sightings overlap in time. Sightings that never overlap may be one person lost
+    and found again, so they are not counted twice, and subjects the correlator could not
+    tell apart (`ambiguous_with`) count as one. A cautious lower bound, never a guess high."""
+    spans: dict[str, list[int]] = {}
+    links: dict[str, set[str]] = {}
+    wanted = set(people)
+    for event in events:
+        site = event.get("site_track_id")
+        if site not in wanted:
+            continue
+        subject = (event.get("details") or {}).get("subject") or {}
+        start = int(subject.get("first_seen_ms") or event.get("started_ms") or event["timestamp_ms"])
+        span = spans.setdefault(site, [start, int(event["timestamp_ms"])])
+        span[0], span[1] = min(span[0], start), max(span[1], int(event["timestamp_ms"]))
+        links.setdefault(site, set()).update(other for other in subject.get("ambiguous_with") or [] if other in wanted)
+    # Possibly-the-same subjects are merged into one span before counting.
+    parent = {site: site for site in spans}
+
+    def root(site: str) -> str:
+        while parent[site] != site:
+            parent[site] = parent[parent[site]]
+            site = parent[site]
+        return site
+
+    for site, others in links.items():
+        for other in others:
+            if site in parent and other in parent:
+                parent[root(site)] = root(other)
+    merged: dict[str, list[int]] = {}
+    for site, (start, end) in spans.items():
+        group = merged.setdefault(root(site), [start, end])
+        group[0], group[1] = min(group[0], start), max(group[1], end)
+    points = sorted([(start, 1) for start, _ in merged.values()] + [(end, -1) for _, end in merged.values()], key=lambda p: (p[0], -p[1]))
+    best = current = 0
+    for _, step in points:  # a start and an end at the same moment count as overlapping
+        current += step
+        best = max(best, current)
+    return best
+
+
 def assess(
     incident: dict[str, Any],
     events: list[dict[str, Any]],
@@ -178,12 +220,25 @@ def assess(
     # The owner's answer about this very incident outranks an earlier declaration (whose head count it may exceed).
     matching.sort(key=lambda visit: visit.incident_id != incident["incident_id"])
     expected_visit = matching[0] if matching else None
-    too_many = expected_visit is not None and expected_visit.people is not None and len(people) > expected_visit.people
+    # Head count against the declaration: only people seen at the same time are certainly different people.
+    # One person lost and found again becomes a second subject, so the plain subject count may double-count.
+    together = people_seen_together(events, people)
+    declared = expected_visit.people if expected_visit is not None else None
+    too_many = declared is not None and together > declared
+    maybe_more = declared is not None and not too_many and len(people) > declared
     if expected_visit is not None:
+        if too_many:
+            count_text = (f"; {together} people were seen at the same time, more than declared. Asking whether the extra "
+                          f"{'person is' if together - declared == 1 else 'people are'} expected (an unexpected visitor is not a concern by itself).")
+        elif maybe_more:
+            count_text = (f"; {len(people)} separate sightings, which may include the same person seen again (at most {together} "
+                          "at the same time), so this still matches.")
+        else:
+            count_text = "."
         context.append({"basis": "owner_declaration", "visit_id": expected_visit.visit_id,
                         "text": f"The owner said to expect {expected_visit.people or 'some'} "
                                 f"{'person' if expected_visit.people == 1 else 'people'} between {_clock(expected_visit.start_ms)} and {_clock(expected_visit.end_ms)}"
-                                + (f"; {len(people)} people were seen, more than declared." if too_many else ".")})
+                                + count_text})
 
     labels = similar_feedback(feedback, set(zone_ids), rule_ids, started_ms)
     calm_feedback = labels.get("expected_activity", 0) + labels.get("false_alarm", 0)
@@ -209,6 +264,11 @@ def assess(
         reasons.append("a restricted area was entered" if restricted and peak != "medium" else "a medium-severity rule fired")
         if too_many:
             reasons.append("more people than the declared visit")
+    elif too_many:
+        # Low severity, ordinary area: the declaration covers some of these people but not all. Ask, don't presume.
+        classification = "needs_attention"
+        reasons.append(f"{together} people were seen at the same time but the owner declared {declared}; "
+                       "worth asking whether the others are expected (not a sign of a problem by itself)")
     elif rare and not (calm_feedback >= 3 and not labels.get("real_concern")):
         classification = "unusual"
         reasons.append("rarely seen here at this time (information only)")
@@ -226,6 +286,8 @@ def assess(
     # ---- recommendation ------------------------------------------------------------------
     action = {"routine": "log_only", "household": "log_only", "expected": "log_only", "unusual": "include_in_summary",
               "needs_attention": "review_clip", "urgent_review": "review_now"}[classification]
+    if classification == "needs_attention" and too_many and rule_level is None:
+        action = "ask_owner"  # only the head count differs: a question, not a review
 
     detection = [event["confidence"] for event in behaviour if event.get("confidence") is not None]
     links = [(event.get("details", {}).get("subject") or {}).get("link_confidence") for event in behaviour]
@@ -245,7 +307,7 @@ def assess(
         "incident_id": incident["incident_id"], "assessed_ms": at_ms, "classification": classification, "level": LEVELS[classification],
         "summary": summary, "observed": observed[-20:], "context": context, "reasons": reasons, "confidence": confidence,
         "recommended_action": action, "recommended_text": RECOMMENDED_ACTIONS[action],
-        "subjects": {"people": len(people), "categories": categories, "site_track_ids": sorted(subjects)},
+        "subjects": {"people": len(people), "people_seen_together": together, "categories": categories, "site_track_ids": sorted(subjects)},
         "zones": zone_ids, "rule_ids": sorted(rule_ids), "peak_rule_severity": peak, "expected_visit_id": expected_visit.visit_id if expected_visit else "",
         "declared_people": expected_visit.people if expected_visit else None, "more_than_declared": too_many,
         "identities": fused, "routine": [row for row in routine_rows if "zone_id" in row],

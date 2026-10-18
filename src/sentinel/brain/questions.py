@@ -85,9 +85,11 @@ def question_text(assessment: dict[str, Any], zone_names: dict[str, str]) -> str
     when = _clock(assessment["observed"][0]["time_ms"]) if assessment["observed"] else _clock(assessment["assessed_ms"])
     declared = assessment.get("declared_people")
     if people and assessment.get("more_than_declared") and declared:
-        # A follow-up to what the owner said earlier, not a fresh question.
-        extra = people - declared
-        return (f"{people} people arrived at {place} (from {when}), but you mentioned {declared}. "
+        # A follow-up to what the owner said earlier, not a fresh question. Counted from people seen
+        # at the same time, so one visitor seen twice is never reported as two.
+        together = assessment["subjects"].get("people_seen_together") or people
+        extra = together - declared
+        return (f"{together} people were here together at {place} (from {when}), but you mentioned {declared}. "
                 + ("Is the extra person expected?" if extra == 1 else f"Are the {extra} extra people expected?"))
     if people:
         who = "A person was" if people == 1 else f"{people} people were"

@@ -16,6 +16,7 @@ from .devices import SimulatedSensors
 from .drone import build_drone_fleet
 from .drone.pairing import CompanionRegistry
 from .installation import InstallationManager
+from .models import effective_categories
 from .netdiag import SystemNetwork
 from .pipeline import CameraWorker
 from .resources import ResourceSampler, directory_size_mb
@@ -25,6 +26,17 @@ from .storage_guard import StorageGuard, StorageSettings
 from .supervisor import SupervisorSettings, WorkerSupervisor
 
 log = logging.getLogger("sentinel.service")
+
+
+def pipeline_key(config: dict[str, Any], camera: dict[str, Any]) -> str:
+    """Everything a camera worker reads when it starts (pipeline.CameraWorker), with inherited
+    site-wide settings resolved: two configs with the same key need no restart of that camera."""
+    return json.dumps({
+        "camera": camera, "categories": effective_categories(config, camera), "detector": config.get("detector", {}) | camera.get("detector", {}),
+        "tracker": config.get("tracker", {}), "recording": config.get("recording", {}),
+        "store_clips": config.get("privacy", {}).get("store_clips", True), "environment": config.get("environment", {}),
+        "config_dir": config.get("_config_dir"),
+    }, sort_keys=True, default=str)
 
 
 def _when(ms: int | None) -> str:
@@ -135,6 +147,9 @@ class SentinelService:
         if start_cameras:
             for camera in cameras(config):
                 self.supervisor.add(camera)
+        # Workers read the detection threshold for the sensitivity when they start.
+        self._worker_sensitivity = self.runtime.settings["sensitivity"]
+        self.runtime.bus.subscribe(self._on_settings)
         self.resources = ResourceSampler(self.storage_dir)
         self.storage_guard = StorageGuard(
             StorageSettings.from_dict(config.get("storage")), self.runtime.media_root, self.runtime.store.protected_media, disk_usage=disk_usage
@@ -195,6 +210,20 @@ class SentinelService:
             self._released = True
             release_instance(self.storage_dir)
 
+    def _on_settings(self, topic: str, payload: dict[str, Any]) -> None:
+        """A sensitivity change also changes the detector's score threshold, which camera workers
+        read at start: restart them (the engine's own thresholds change in place)."""
+        if topic != "settings" or payload.get("sensitivity", self._worker_sensitivity) == self._worker_sensitivity:
+            return
+        with self._config_lock:
+            self._worker_sensitivity = payload["sensitivity"]
+            if self.start_cameras:
+                current = {camera["id"]: camera for camera in cameras(self.config)}
+                for camera_id in list(self.supervisor.entries):
+                    self.supervisor.remove(camera_id)
+                    if camera_id in current:
+                        self.supervisor.add(current[camera_id])
+
     def apply_config(self, raw: dict[str, Any]) -> None:
         """Called by the setup editor after a validated save: update rules and
         zones in place and restart only the cameras whose settings changed."""
@@ -202,7 +231,7 @@ class SentinelService:
         raw.pop("_config_recovery", None)
         config = resolve_env(raw)
         with self._config_lock:
-            previous = {camera["id"]: json.dumps(camera, sort_keys=True) for camera in cameras(self.config)}
+            previous = {camera["id"]: pipeline_key(self.config, camera) for camera in cameras(self.config)}
             self.config = config
             self.runtime.reconfigure(config)
             self.supervisor.settings = SupervisorSettings.from_dict(config.get("health", {}).get("supervisor"))
@@ -212,8 +241,8 @@ class SentinelService:
             if self.start_cameras:
                 current = {camera["id"]: camera for camera in cameras(config)}
                 for camera_id in list(self.supervisor.entries):
-                    if camera_id not in current or json.dumps(current[camera_id], sort_keys=True) != previous.get(camera_id):
-                        self.supervisor.remove(camera_id)
+                    if camera_id not in current or pipeline_key(config, current[camera_id]) != previous.get(camera_id):
+                        self.supervisor.remove(camera_id)  # re-added below with the new settings; ONNX sessions are shared, so no model reload
                 for camera_id, camera in current.items():
                     if camera_id not in self.supervisor.entries:
                         self.supervisor.add(camera)

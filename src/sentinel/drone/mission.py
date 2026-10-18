@@ -84,6 +84,8 @@ def plan_route(home: tuple[float, float], target: tuple[float, float], geofence:
     problems |= {f"climb_{p}" for p in geofence.violations(home[0], home[1], transit) if "altitude" in p}
     for point in _sample(home, hover_at, step_m=1.0):
         problems |= {f"route_{p}" for p in geofence.violations(point[0], point[1], transit)}
+    # Exact as well: a fence corner or a thin exclusion between two samples is still found.
+    problems |= {f"route_{p}" for p in geofence.path_violations(home, hover_at) if p != "path_starts_outside_geofence"}
     route.problems = sorted(problems)
     return route
 

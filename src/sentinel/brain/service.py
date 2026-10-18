@@ -52,6 +52,8 @@ class BrainService:
         self.runtime = runtime
         self.settings = settings
         self.memory = BrainMemory(runtime.store, settings)
+        # A stopping worker never writes again: a newer brain may already own the memory (restart).
+        self.memory.gate = lambda: not (self._stopping.is_set() and threading.current_thread() is self._thread)
         self.short = ShortTermMemory(settings)
         self.routine = RoutineMemory(settings, self.memory.load_routine())
         self.preferences = Preferences.from_dict(self.memory.load_preferences())
@@ -74,6 +76,8 @@ class BrainService:
         self._last_purge_ms = 0
         self.processed = 0
         self.dropped = 0
+        self.discarded = 0  # queued work dropped by stop() before it started
+        self.suppressed = 0  # publications refused because the brain was stopping
         self.errors = 0
         self.last_error = ""
         self._last_problem_ms = 0  # wall clock of the last error or overflow; the health component recovers 10 minutes later
@@ -88,18 +92,39 @@ class BrainService:
         self._thread.start()
 
     def stop(self, wait: bool = True) -> None:
+        """Stop for good. Queued work that has not started is discarded: every event is in the
+        event store, and the brain is advisory, so nothing an alert depends on is lost. An item
+        already being handled may finish, but from the moment of stop the worker neither writes
+        memory nor publishes, so a newer brain (restart) never races a stale one. The worker
+        exits within a fraction of a second after its current item, even with a full queue.
+        `wait=True` joins it and then saves the routine once more."""
         if self._unsubscribe:
             self._unsubscribe()
             self._unsubscribe = None
         self._stopping.set()
+        self.discarded += self._drain()
         try:
-            self._queue.put_nowait(None)
+            self._queue.put_nowait(None)  # wakes the worker now; it also checks _stopping on its own
         except queue.Full:
             pass
         if wait and self._thread is not None:
             self._thread.join(5)
             with self._lock:
                 self._save_routine(_now(), force=True)
+
+    def _drain(self) -> int:
+        drained = 0
+        while True:
+            try:
+                item = self._queue.get_nowait()
+            except queue.Empty:
+                return drained
+            self._queue.task_done()
+            drained += item is not None
+
+    @property
+    def alive(self) -> bool:
+        return self._thread is not None and self._thread.is_alive()
 
     def _bootstrap_routine(self) -> None:
         """First start: learn from the activity log already kept (visits table), oldest first.
@@ -121,6 +146,8 @@ class BrainService:
             self._enqueue((topic, payload))
 
     def _enqueue(self, item: tuple[str, Any]) -> None:
+        if self._stopping.is_set():
+            return
         try:
             self._queue.put_nowait(item)
         except queue.Full:
@@ -158,12 +185,17 @@ class BrainService:
             self._reconcile_withdrawals()
         except Exception as error:  # contained like any other brain work
             log.warning("withdrawn-member check skipped: %s", error)
-        while True:
-            item = self._queue.get()
+        while not self._stopping.is_set():
             try:
-                if item is None:
-                    return
+                item = self._queue.get(timeout=0.25)
+            except queue.Empty:
+                continue
+            try:
+                if item is None or self._stopping.is_set():
+                    continue
                 with self._lock:
+                    if self._stopping.is_set():  # stopped while waiting for the lock
+                        continue
                     self._handle(*item)
                 self.processed += 1
             except Exception as error:  # contained: the brain must never take down Sentinel
@@ -173,10 +205,14 @@ class BrainService:
                 log.exception("brain failed on %s", item[0] if item else "?")
             finally:
                 self._queue.task_done()
+        self.discarded += self._drain()  # anything left behind, so flush() never waits on a stopped worker
 
     # ---- worker ---------------------------------------------------------------------------------
 
     def _publish(self, key: str, payload: dict[str, Any]) -> None:
+        if self._stopping.is_set():  # a stopped brain is silent; its replacement speaks for the site
+            self.suppressed += 1
+            return
         self.runtime.bus.publish(TOPICS[key], payload)
 
     def _zone_types(self) -> dict[str, str]:

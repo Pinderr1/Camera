@@ -96,7 +96,7 @@ Phone presence comes from paired phones only. The owner pairs a phone (`POST /ap
 | `urgent_review` | a high-severity rule fired. An expected visit or a recognized member never dismisses it; the reasons say to check who it is |
 | `household` | every person was a `household_member` and no restricted area was involved |
 | `expected` | an active expected visit covers the time, categories, zones (restricted only if listed) and number of people, or the owner answered that this visit was expected |
-| `needs_attention` | a medium-severity rule fired, a restricted area was entered, or more people came than declared |
+| `needs_attention` | a medium-severity rule fired, a restricted area was entered, or more people came than declared (then `ask_owner` when no rule above low fired) |
 | `unusual` | otherwise, if the activity is rare here at this time or a stay is long. Information only |
 | `routine` | everything else, including rare activity the owner marked 3 or more times as expected or a false alarm (with no real concern) at a similar time |
 
@@ -106,7 +106,7 @@ Example outcomes (unit tests): a weekday-afternoon front-door visit after three 
 
 ## Owner conversation contracts (Phase 2)
 
-Questions are templated, with no language model. One kind exists today, `visit_expected`: "2 people were seen in Front porch at 19:04. Were you expecting these visitors?" Its quick replies are `expected`, `not_expected` and `unsure`. When more people arrive than the owner declared, the question follows up on that declaration instead: "3 people arrived at Front porch (from 19:04), but you mentioned 2. Is the extra person expected?" The owner's answer about an incident outranks the earlier head count when it is reassessed. The question is asked at most once per incident, only about people or vehicles, never about household members, expected visits or routine activity, and within the personality's daily budget. During quiet hours, `deliver_after_ms` is moved to the end of quiet hours, except for urgent reviews.
+Questions are templated, with no language model. One kind exists today, `visit_expected`: "2 people were seen in Front porch at 19:04. Were you expecting these visitors?" Its quick replies are `expected`, `not_expected` and `unsure`. When more people arrive than the owner declared, the question follows up on that declaration instead: "3 people were here together at Front porch (from 19:04), but you mentioned 2. Is the extra person expected?" The owner's answer about an incident outranks the earlier head count when it is reassessed. The head count is cautious: only people seen at the same time are certainly different people (`subjects.people_seen_together`), so one visitor lost behind the garage and found again, or two subjects the correlator could not tell apart, is never counted twice; the assessment then still matches the declaration and says that some sightings may be the same person. A mismatch is a question, not a concern: it never changes the alert policy. The question is asked at most once per incident, only about people or vehicles, never about household members, expected visits or routine activity, and within the personality's daily budget. During quiet hours, `deliver_after_ms` is moved to the end of quiet hours, except for urgent reviews.
 
 Replies are given as a quick-reply id or as free text, which a small predictable matcher maps to a reply id, or leaves unanswered with a request to choose. "Not sure" and "not expected" are never read as agreement, and "No worries, it's my friend" is ambiguous.
 
@@ -148,6 +148,7 @@ Other preferences: `questions_per_day` (override), `quiet_hours`, `language` (on
 
 - No cloud calls, no language model, no new detector. Reasoning is a few dictionary lookups per incident update.
 - Bus callbacks only enqueue (bounded `queue_size`). If the queue overflows, the dropped count is reported as the `brain` health component (degraded, never notified). Detection and alerts are unaffected.
+- **Stopping** (disable, settings change, shutdown) works with a full queue: work that has not started is discarded (`discarded`; every event is still in the event store), the worker checks for stop on its own and exits after its current item, and from the moment of stop it neither writes memory nor publishes (`suppressed`), so a replacement brain never races a stale one. A clean shutdown waits for the worker and saves the routine once more; a restart through a settings change does not wait (it may lose up to ten minutes of routine learning since the last periodic save).
 - One worker thread. Lock order is always brain → runtime. The worker never takes the runtime lock, and the runtime never waits for the brain.
 - Processing errors are contained, counted and reported the same way.
 - Memory is bounded everywhere: short-term caps, routine key cap, retention per layer.

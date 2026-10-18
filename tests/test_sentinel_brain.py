@@ -248,12 +248,70 @@ class ReasoningTests(unittest.TestCase):
     def test_expected_visit_and_its_limits(self):
         start = at(0, 19)
         tonight = ExpectedVisit("ev1", start - 60_000, "owner", start - 60_000, start + 3 * 3_600_000, people=2)
-        two = [event(start, site="site_1"), event(start + 1000, site="site_2")]
+        seen = {"subject": {"first_seen_ms": start - 5000}}  # in view together before entering, as the engine reports
+        two = [event(start, site="site_1", details=seen), event(start + 1000, site="site_2", details=seen)]
         self.assertEqual(self._assess(two, zones=["porch"], opened_ms=start, expected=[tonight])["classification"], "expected")
-        three = two + [event(start + 2000, site="site_3")]
+        three = two + [event(start + 2000, site="site_3", details=seen)]
         result = self._assess(three, zones=["porch"], opened_ms=start, expected=[tonight])
         self.assertEqual(result["classification"], "needs_attention")
         self.assertIn("more people than the declared visit", result["reasons"])
+
+    # ---- F15: more visitors than declared, counted without double-counting ----
+
+    def _visit_events(self, start, sites, *, severity="low", zone="porch"):
+        return [event(start + 1000 * n, zone=zone, severity=severity, site=site, rule_id="porch_low",
+                      details={"subject": {"first_seen_ms": first, "ambiguous_with": ambiguous}})
+                for n, (site, first, ambiguous) in enumerate(sites)]
+
+    def test_f15_extra_visitor_on_a_low_severity_incident_is_a_question_not_routine(self):
+        start = at(0, 19)
+        one_friend = ExpectedVisit("ev1", start - 60_000, "owner", start - 60_000, start + 3 * 3_600_000, people=1)
+        events = self._visit_events(start, [("site_1", start - 4000, []), ("site_2", start - 3000, [])])
+        result = self._assess(events, zones=["porch"], opened_ms=start, expected=[one_friend], severity="low")
+        self.assertEqual(result["classification"], "needs_attention")
+        self.assertEqual(result["recommended_action"], "ask_owner", "a question, not a review or an alert")
+        self.assertTrue(result["more_than_declared"])
+        self.assertEqual((result["subjects"]["people_seen_together"], result["declared_people"]), (2, 1))
+        self.assertTrue(any("declared 1" in reason for reason in result["reasons"]))
+        self.assertTrue(all(neutral(text) for text in result["reasons"] + [c["text"] for c in result["context"]]))
+        self.assertEqual(result["alert"], {"notified": False, "severity": ""}, "advisory: the alert decision is reported, never changed")
+        from sentinel.brain.questions import question_text
+
+        text = question_text(result, {"porch": "Porch"})
+        self.assertIn("2 people were here together", text)
+        self.assertIn("but you mentioned 1", text)
+        self.assertTrue(neutral(text))
+
+    def test_f15_one_visitor_seen_twice_is_not_two_people(self):
+        start = at(0, 19)
+        one_friend = ExpectedVisit("ev1", start - 60_000, "owner", start - 60_000, start + 3 * 3_600_000, people=1)
+        # Lost behind the garage and found again 40 s later: a second subject, but never two at once.
+        sequential = self._visit_events(start, [("site_1", start - 4000, [])]) +             [event(start + 40_000, severity="low", site="site_2", rule_id="porch_low", details={"subject": {"first_seen_ms": start + 38_000}})]
+        result = self._assess(sequential, zones=["porch"], opened_ms=start, expected=[one_friend], severity="low")
+        self.assertEqual(result["classification"], "expected")
+        self.assertFalse(result["more_than_declared"])
+        self.assertTrue(any("may include the same person" in c["text"] for c in result["context"]))
+        # Two overlapping subjects the correlator could not tell apart count as one, too.
+        ambiguous = self._visit_events(start, [("site_1", start - 4000, ["site_2"]), ("site_2", start - 3000, ["site_1"])])
+        self.assertEqual(self._assess(ambiguous, zones=["porch"], opened_ms=start, expected=[one_friend], severity="low")["classification"], "expected")
+
+    def test_f15_rules_and_declarations_keep_their_precedence(self):
+        start = at(0, 19)
+        two = ExpectedVisit("ev1", start - 60_000, "owner", start - 60_000, start + 3 * 3_600_000, people=2)
+        three = [("site_1", start - 5000, []), ("site_2", start - 5000, []), ("site_3", start - 5000, [])]
+        medium = self._assess(self._visit_events(start, three, severity="medium"), zones=["porch"], opened_ms=start, expected=[two])
+        self.assertEqual((medium["classification"], medium["recommended_action"]), ("needs_attention", "review_clip"))
+        high = self._assess(self._visit_events(start, three, severity="high"), zones=["porch"], opened_ms=start, expected=[two], severity="high")
+        self.assertEqual(high["classification"], "urgent_review")
+        anyone = ExpectedVisit("ev2", start - 60_000, "owner", start - 60_000, start + 3 * 3_600_000, people=None)
+        self.assertEqual(self._assess(self._visit_events(start, three), zones=["porch"], opened_ms=start, expected=[anyone], severity="low")[
+            "classification"], "expected", "a declaration without a number covers any number")
+        answered = ExpectedVisit("ev3", start, "owner", start, start + 7_200_000, people=None, incident_id="inc_1", source="question_reply")
+        self.assertEqual(self._assess(self._visit_events(start, three), zones=["porch"], opened_ms=start, expected=[two, answered], severity="low")[
+            "classification"], "expected", "the owner's answer about this visit outranks the earlier head count")
+        expired = ExpectedVisit("ev4", start - 7_200_000, "owner", start - 7_200_000, start - 3_600_000, people=3)
+        self.assertNotEqual(self._assess(self._visit_events(start, three), zones=["porch"], opened_ms=start, expected=[expired], severity="low")[
+            "classification"], "expected", "declarations stay temporary")
 
     def test_unusual_never_raises_above_information(self):
         routine = trained_routine(days=21)
@@ -796,6 +854,134 @@ class AuditF16Tests(unittest.TestCase):
             removed = runtime.identity_member_removed(member["member_id"], "owner")
             self.assertEqual(removed["brain"]["assessments_scrubbed"], 5001)
             self.assertEqual(runtime.store.brain_records_containing("assessment", member["member_id"]), [])
+        finally:
+            runtime.close()
+
+
+class AuditF15Tests(unittest.TestCase):
+    """F15 through the real tracker, engine, incidents, alert policy and brain."""
+
+    setUp, tearDown, runtime = EndToEndTests.setUp, EndToEndTests.tearDown, EndToEndTests.runtime
+
+    def test_two_people_after_declaring_one_friend_gets_a_question_and_no_alert_change(self):
+        yard_low = {"id": "yard_low", "type": "zone_entry", "zones": ["yard"], "classes": ["person"], "severity": "low"}
+        runtime = self.runtime([yard_low])
+        try:
+            start = at(0, 19)
+            # "One friend is coming over tonight" (on the simulated clock; declare_visit checks the wall clock).
+            runtime.brain.expected.append(ExpectedVisit("ev_friend", start - 60_000, "owner", start - 60_000, start + 3 * 3_600_000, people=1))
+            driver = RuntimeDriver(runtime, start)
+            driver.run(6, {"cam_a": [person(0.2, 0.6), person(0.3, 0.6)]}).run(200)  # two people walk in together
+            runtime.brain.flush(10)
+            [assessment] = runtime.brain.assessments()
+            self.assertEqual(assessment["classification"], "needs_attention")
+            self.assertEqual(assessment["recommended_action"], "ask_owner")
+            self.assertEqual(assessment["subjects"]["people_seen_together"], 2)
+            [question] = runtime.brain.questions("open")
+            self.assertIn("but you mentioned 1", question["text"])
+            self.assertEqual(self.notifications, [], "a low-severity rule pushes nothing, with or without the brain")
+            self.assertEqual(assessment["alert"]["notified"], False)
+        finally:
+            runtime.close()
+
+
+class AuditF17Tests(unittest.TestCase):
+    """F17: the brain worker stops even with a full queue, and a stopped worker stays silent."""
+
+    setUp, tearDown, runtime, walk_into = EndToEndTests.setUp, EndToEndTests.tearDown, EndToEndTests.runtime, EndToEndTests.walk_into
+
+    @staticmethod
+    def brain_threads():
+        import threading
+
+        return [thread for thread in threading.enumerate() if thread.name == "sentinel-brain" and thread.is_alive()]
+
+    def test_full_queue_and_blocked_handler_still_stop_without_later_writes(self):
+        import threading
+
+        runtime = self.runtime([YARD_MEDIUM], brain={"enabled": True, "queue_size": 10})
+        brain = runtime.brain
+        entered, release = threading.Event(), threading.Event()
+        real_handle = brain._handle
+
+        def blocked(topic, payload):
+            if payload.get("block"):
+                entered.set()
+                release.wait(10)
+                # what a long-running handler does after stop: both must be refused
+                brain.memory.save_assessment({"incident_id": "late", "assessed_ms": 1, "opened_ms": 1, "identities": {}}, 1)
+                brain._publish("incident", {"incident_id": "late"})
+                return
+            real_handle(topic, payload)
+
+        brain._handle = blocked
+        try:
+            brain._enqueue(("activity", {"block": True}))
+            self.assertTrue(entered.wait(5))
+            for n in range(20):  # 10 fit, 10 overflow
+                brain._enqueue(("activity", {"visits": [], "now_ms": at(0, 12) + n, "monitoring": True}))
+            self.assertEqual(brain._queue.qsize(), 10)
+            published_before = len(self.topics)
+            brain.stop(wait=False)  # the sentinel cannot be queued behind a full queue any more
+            self.assertEqual(brain.discarded, 10, "queued work that had not started is discarded")
+            release.set()
+            brain._thread.join(3)
+            self.assertFalse(brain.alive, "the worker exited after its current item")
+            self.assertIsNone(runtime.store.get_brain_record("assess_late"), "no memory write after stop")
+            self.assertEqual(len(self.topics), published_before, "no publication after stop")
+            self.assertGreaterEqual(brain.suppressed, 1)
+            brain._enqueue(("activity", {"visits": [], "now_ms": at(0, 13), "monitoring": True}))
+            self.assertEqual(brain._queue.qsize(), 0, "a stopped brain accepts no new work")
+            self.assertTrue(brain.flush(1), "flush never waits on a stopped worker")
+        finally:
+            release.set()
+            runtime.close()
+
+    def test_repeated_enable_disable_leaves_exactly_one_worker(self):
+        runtime = self.runtime([YARD_MEDIUM])
+        try:
+            config = runtime.config
+            first = runtime.brain
+            for round_ in range(4):
+                runtime.reconfigure(config | {"brain": {"enabled": False}})
+                runtime.reconfigure(config | {"brain": {"enabled": True, "queue_size": 100 + round_}})  # a settings change replaces it
+            deadline = time.monotonic() + 5
+            while len(self.brain_threads()) > 1 and time.monotonic() < deadline:
+                time.sleep(0.05)
+            self.assertEqual(len(self.brain_threads()), 1, "no stale worker survives a restart")
+            self.assertFalse(first.alive)
+            self.topics.clear()
+            self.walk_into(runtime, at(0, 19), x=0.25)
+            assessments = [payload for topic, payload in self.topics if topic == TOPICS["incident"]]
+            self.assertTrue(assessments)
+            self.assertEqual(len({a["revision"] for a in assessments}), len(assessments), "one brain assessed: no duplicate revisions")
+            runtime.reconfigure(config | {"brain": {"enabled": False}})
+            deadline = time.monotonic() + 5
+            while self.brain_threads() and time.monotonic() < deadline:
+                time.sleep(0.05)
+            self.assertEqual(self.brain_threads(), [])
+        finally:
+            runtime.close()
+
+    def test_clean_stop_saves_memory_and_a_new_worker_carries_on(self):
+        runtime = self.runtime([YARD_MEDIUM])
+        try:
+            self.walk_into(runtime, at(0, 19), x=0.25)
+            runtime.brain.activity([visit(at(0, 19, 5), zone="yard", zone_type="yard")], at(0, 19, 6), True)
+            runtime.brain.flush(5)
+            runtime.brain.stop()  # wait=True: joined, routine saved
+            self.assertFalse(runtime.brain.alive)
+            saved = runtime.store.get_brain_record("routine")
+            self.assertTrue(saved, "the learned routine was persisted at stop")
+            from sentinel.brain.service import BrainService
+
+            runtime.brain = BrainService(runtime, runtime.brain.settings)
+            runtime.brain.start()
+            self.assertTrue(runtime.brain.routine.baselines, "the new worker starts from the saved routine")
+            self.assertEqual(len(runtime.brain.assessments()), 1)
+            self.walk_into(runtime, at(0, 20), x=0.25)
+            self.assertEqual(len(runtime.brain.assessments()), 2)
+            self.assertEqual(len(self.brain_threads()), 1)
         finally:
             runtime.close()
 

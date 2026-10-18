@@ -39,7 +39,7 @@ Example (`scripts/guardian_demo.py`, simulated):
 > **Owner:** Two friends are coming over for the next 3 hours.
 > **Sentinel:** Got it. I'll expect 2 visitors for 3 hours from 19:02. If more people arrive than that, I'll ask you.
 > *(two people arrive: expected, no question)*
-> **Phone:** 3 people arrived at Front porch (from 19:04), but you mentioned 2. Is the extra person expected? `Yes, expected | No, not expected | Not sure | Show cameras`
+> **Phone:** 3 people were here together at Front porch (from 19:04), but you mentioned 2. Is the extra person expected? `Yes, expected | No, not expected | Not sure | Show cameras`
 > **Owner:** Yes, that's my brother. Remember him from now on.
 > **Sentinel:** Understood. I'll treat this visit as expected. That covers this visit only: I don't remember people or treat anyone as trusted from a reply. Household members are added only through enrollment with their consent.
 

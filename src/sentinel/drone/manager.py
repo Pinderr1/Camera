@@ -8,12 +8,12 @@ from typing import Any, Callable
 
 from . import catalog
 from .ardupilot import LANDING_MODES, RETURN_MODES, audit_parameters, flight_state
-from .base import DroneAdapter, FlightCommandRejected, distance_m, map_point_to_geo
+from .base import DroneAdapter, FlightCommandRejected, distance_m, map_point_to_geo, valid_coordinates
 from .commissioning import RECORD_KINDS, journey
 from .flight_health import FlightHealthMonitor
 from .geofence import Geofence
 from .mission import Route, plan_route, to_qgc_plan, to_waypoints_text
-from .standoff import DEFAULT_STANDOFF_M, DRONE_SIGHTING_MAX_AGE_MS, MIN_STANDOFF_M, PersonArea, nearest, path_conflicts, station_for
+from .standoff import DEFAULT_STANDOFF_M, DRONE_SIGHTING_MAX_AGE_MS, MIN_STANDOFF_M, PersonArea, nearest, path_conflicts, path_nearest, station_for
 
 OPEN_REQUEST_STATES = {"pending_approval", "approved", "in_progress"}
 FINAL_STATES = {"denied", "expired", "completed", "aborted", "interrupted", "not_flown"}
@@ -598,6 +598,41 @@ class DroneManager:
 
     def command(self, action: str, operator: str, params: dict[str, Any] | None = None) -> None:
         params = params or {}
+        try:
+            self._command(action, operator, params)
+        except FlightCommandRejected as error:  # refusals are part of the record too
+            self.audit(operator, f"drone_{action}_refused", params | {"reason": str(error)[:300]})
+            raise
+
+    def _check_goto(self, lat: float, lon: float, altitude: float) -> None:
+        """Before any motion: the destination and the whole straight path from where the aircraft
+        is now, against the inclusion fence (also concave), exclusion zones and every reported
+        person with the standoff. Hold, return home and land are never checked here: stopping
+        or coming back must always remain possible. Applies to every adapter."""
+        problems = self.geofence.violations(lat, lon, altitude)
+        if problems:
+            raise FlightCommandRejected(f"target rejected: {', '.join(problems)}")
+        people = self.reported_people()
+        closest, _ = nearest(self.site_origin, people, lat, lon)
+        if closest < self.safety.standoff_m:
+            raise FlightCommandRejected(f"target_near_person: a person was reported {closest:.0f} m from it "
+                                        f"(standoff {self.safety.standoff_m:g} m)")
+        telemetry = self.adapter.telemetry()
+        if not valid_coordinates(telemetry.lat, telemetry.lon):
+            raise FlightCommandRejected("position_unknown: the path cannot be checked without a current position (use hold, return home or land)")
+        start = (telemetry.lat, telemetry.lon)
+        path = self.geofence.path_violations(start, (lat, lon))
+        if path:
+            raise FlightCommandRejected(f"path rejected: {', '.join(path)}"
+                                        + (" (the aircraft is outside the geofence: use return home or land)" if "path_starts_outside_geofence" in path else ""))
+        along, _ = path_nearest(self.site_origin, people, start, (lat, lon))
+        here, _ = nearest(self.site_origin, people, *start)
+        # Already inside the standoff (a person walked up): a move that only gets farther away is allowed.
+        if along < min(self.safety.standoff_m, here) - 0.01:
+            raise FlightCommandRejected(f"path_near_person: the straight path passes about {along:.0f} m from a reported person "
+                                        f"(standoff {self.safety.standoff_m:g} m)")
+
+    def _command(self, action: str, operator: str, params: dict[str, Any]) -> None:
         with self._lock:
             if action == "takeoff":
                 blockers = self.preflight_blockers()
@@ -610,13 +645,7 @@ class DroneManager:
             elif action == "goto":
                 lat, lon = float(params["lat"]), float(params["lon"])
                 altitude = float(params.get("altitude_m", self.safety.transit_altitude_m))
-                problems = self.geofence.violations(lat, lon, altitude)
-                if problems:
-                    raise FlightCommandRejected(f"target rejected: {', '.join(problems)}")
-                closest, _ = nearest(self.site_origin, self.reported_people(), lat, lon)
-                if closest < self.safety.standoff_m:
-                    raise FlightCommandRejected(f"target_near_person: a person was reported {closest:.0f} m from it "
-                                                f"(standoff {self.safety.standoff_m:g} m)")
+                self._check_goto(lat, lon, altitude)
                 self.adapter.goto(lat, lon, altitude)
             elif action == "hold":
                 self.adapter.hold()

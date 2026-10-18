@@ -134,6 +134,96 @@ class DroneManagerTests(unittest.TestCase):
             manager.command("hold", "op")
 
 
+class RoutePathTests(unittest.TestCase):
+    """F10: manual goto checks the whole straight path, not only the destination. Built-in
+    simulator only: no SITL, no aircraft."""
+
+    def setUp(self):
+        self.real_time = manager_module.time
+        manager_module.time = FakeTime()
+        self.geo = lambda x, y: map_point_to_geo(ORIGIN, x, y)
+
+    def tearDown(self):
+        manager_module.time = self.real_time
+
+    def flying(self, corners=((0, 0), (150, 0), (150, 100), (0, 100)), exclusions=(), at=(10, 50)):
+        fence = Geofence([list(self.geo(x, y)) for x, y in corners], 40, 5, [[list(self.geo(x, y)) for x, y in zone] for zone in exclusions])
+        drone = SimulatedDrone(self.geo(*at), cruise_speed_mps=10)
+        drone.connect()
+        audit = []
+        manager = DroneManager(drone, fence, ORIGIN, DroneSafetyConfig(hover_s=2), home=self.geo(*at),
+                               audit=lambda actor, action, body: audit.append((action, body)))
+        manager.command("takeoff", "op", {"altitude_m": 10})
+        run(manager, 6)
+        return manager, drone, audit
+
+    def goto(self, manager, x, y):
+        lat, lon = self.geo(x, y)
+        manager.command("goto", "op", {"lat": lat, "lon": lon, "altitude_m": 10})
+
+    def assert_refused(self, manager, drone, audit, x, y, reason):
+        mode = drone.mode
+        with self.assertRaisesRegex(FlightCommandRejected, reason):
+            self.goto(manager, x, y)
+        self.assertEqual(drone.mode, mode, "nothing was commanded")
+        self.assertEqual(audit[-1][0], "drone_goto_refused")
+        self.assertIn(reason, audit[-1][1]["reason"])
+
+    def test_a_clear_destination_behind_a_person_is_refused(self):
+        manager, drone, audit = self.flying()
+        manager.people_areas = lambda: [{"source": "camera", "label": "Path", "map_polygon": [[70, 48], [74, 48], [74, 52], [70, 52]]}]
+        self.assert_refused(manager, drone, audit, 140, 50, "path_near_person")  # target 66 m clear; the path crosses the person
+        self.goto(manager, 10, 95)  # a path that keeps the standoff is accepted
+        self.assertEqual(drone.mode, "enroute")
+
+    def test_position_uncertainty_counts(self):
+        manager, drone, audit = self.flying()
+        sighting = lambda radius: [{"source": "drone_video", "label": "person", "point": list(self.geo(75, 85)), "radius_m": radius}]  # noqa: E731
+        manager.reported_people = lambda request=None, now_ms=None: [manager_module.PersonArea.from_dict(a) for a in sighting(10)]
+        self.assert_refused(manager, drone, audit, 140, 50, "path_near_person")  # 35 m from the line, minus 10 m uncertainty
+        manager.reported_people = lambda request=None, now_ms=None: [manager_module.PersonArea.from_dict(a) for a in sighting(0)]
+        self.goto(manager, 140, 50)
+        self.assertEqual(drone.mode, "enroute")
+
+    def test_concave_fence_and_thin_exclusions(self):
+        u_shape = ((0, 0), (150, 0), (150, 100), (100, 100), (100, 30), (50, 30), (50, 100), (0, 100))
+        manager, drone, audit = self.flying(corners=u_shape, at=(20, 80))
+        self.assert_refused(manager, drone, audit, 130, 80, "path_leaves_geofence")  # both ends inside, the notch between
+        self.goto(manager, 20, 10)
+        self.assertEqual(drone.mode, "enroute")
+        strip = [(60, 0), (60.4, 0), (60.4, 100), (60, 100)]  # thinner than the 1 m route sampling
+        manager, drone, audit = self.flying(exclusions=[strip], at=(10, 50))
+        self.assert_refused(manager, drone, audit, 120, 50, "path_crosses_exclusion_0")
+        from sentinel.drone.mission import plan_route
+
+        route = plan_route(self.geo(10, 50), self.geo(120, 50), manager.geofence, safe_transit_altitude_m=10, inspection_altitude_m=10, hover_s=1)
+        self.assertIn("route_path_crosses_exclusion_0", route.problems, "inspection routes are checked exactly too")
+
+    def test_stopping_and_moving_away_always_stay_possible(self):
+        manager, drone, audit = self.flying()
+        manager.people_areas = lambda: [{"source": "camera", "label": "Lawn", "map_polygon": [[14, 48], [18, 48], [18, 52], [14, 52]]}]  # 4 m away
+        self.assert_refused(manager, drone, audit, 140, 50, "path_near_person")  # past the person
+        self.goto(manager, 10, 95)  # straight away from them, to a clear point
+        self.assertEqual(drone.mode, "enroute")
+        manager.command("hold", "op")
+        manager.command("return_home", "op")
+        self.assertEqual(drone.mode, "returning")
+
+    def test_without_a_position_the_path_cannot_be_checked(self):
+        manager, drone, audit = self.flying()
+        real = drone.telemetry
+
+        def unknown():
+            telemetry = real()
+            telemetry.lat = telemetry.lon = None
+            return telemetry
+
+        drone.telemetry = unknown
+        self.assert_refused(manager, drone, audit, 20, 50, "position_unknown")
+        manager.command("land", "op")  # stopping never needs the check
+        self.assertEqual(drone.mode, "landing")
+
+
 class MavlinkTests(unittest.TestCase):
     def test_commands_are_refused(self):
         adapter = MavlinkTelemetryAdapter("udp:127.0.0.1:14550")

@@ -564,6 +564,89 @@ class SetupApiTests(unittest.TestCase):
         self.assertIs(self.service.workers["cam_front"], unchanged, "editing one camera does not restart the others")
 
 
+# ---- F07: site-wide pipeline settings reach running camera workers ----
+
+
+class LiveCategoryTests(unittest.TestCase):
+    """Simulated cameras with the scripted detector: no model, no network."""
+
+    def setUp(self):
+        from sentinel.pipeline import CameraWorker
+        from sentinel.service import SentinelService
+
+        self.created = []  # (camera id, worker, categories handed to the detector)
+
+        class RecordingWorker(CameraWorker):
+            def _create_detector(worker, categories, *, cpu_only=False):
+                self.created.append((worker.camera["id"], worker, copy.deepcopy(categories)))
+                return super()._create_detector(categories, cpu_only=cpu_only)
+
+        self.directory = tempfile.TemporaryDirectory()
+        config = copy.deepcopy(CONFIG)
+        config["storage"] = {"dir": self.directory.name}
+        config["drone"]["enabled"] = False
+        config["categories"] = {"animal": {"detect": False, "alerts": False}}  # animals off site-wide
+        backyard = next(c for c in config["cameras"] if c["id"] == "cam_backyard")
+        backyard["categories"] = {"animal": {"detect": False, "alerts": False}}  # its own settings override the site-wide ones
+        backyard["detector"] = {"min_box_area": 0.0004}
+        self.service = SentinelService(config, start_cameras=True, worker_factory=RecordingWorker)
+        self.service.start()
+        self.wait_for(lambda: {c for c, _, _ in self.created} == {"cam_driveway", "cam_front", "cam_backyard"})
+
+    def tearDown(self):
+        self.service.stop()
+        self.directory.cleanup()
+
+    @staticmethod
+    def wait_for(predicate, timeout=10.0):
+        deadline = __import__("time").time() + timeout
+        while not predicate():
+            if __import__("time").time() > deadline:
+                raise AssertionError("condition not reached")
+            __import__("time").sleep(0.05)
+
+    def detector_categories(self, camera_id):
+        return [categories for camera, _, categories in self.created if camera == camera_id][-1]
+
+    def test_enabling_animals_site_wide_reaches_the_running_detectors(self):
+        before = dict(self.service.workers)
+        self.assertFalse(self.detector_categories("cam_front")["animal"]["detect"])
+        self.service.site.set_categories({"animal": {"detect": True, "alerts": False}}, "tester")
+        self.wait_for(lambda: sum(1 for camera, _, _ in self.created if camera == "cam_front") == 2
+                      and sum(1 for camera, _, _ in self.created if camera == "cam_driveway") == 2)
+        for camera_id in ("cam_front", "cam_driveway"):
+            self.assertTrue(self.detector_categories(camera_id)["animal"]["detect"], f"{camera_id} now detects animals")
+            self.assertIsNot(self.service.workers[camera_id], before[camera_id])
+        self.assertIs(self.service.workers["cam_backyard"], before["cam_backyard"], "its own setting overrides the site-wide one: untouched")
+        self.assertEqual(sum(1 for camera, _, _ in self.created if camera == "cam_backyard"), 1)
+
+    def test_sensitivity_change_reaches_the_detection_threshold(self):
+        before = dict(self.service.workers)
+        self.service.runtime.update_settings({"arm_mode": "away"}, "tester")  # not read by workers: nothing restarts
+        self.assertEqual(len(self.created), 3)
+        self.service.runtime.update_settings({"sensitivity": "high"}, "tester")
+        self.wait_for(lambda: len(self.created) == 6)
+        for camera_id, worker in self.service.workers.items():
+            self.assertIsNot(worker, before[camera_id])
+
+    def test_changes_a_worker_does_not_read_restart_nothing(self):
+        before = dict(self.service.workers)
+        self.service.site.set_rule_enabled(self.service.site.config["rules"][0]["id"], False, "tester")  # rules live in the engine
+        self.service.site.set_site_name("Shop", "tester")
+        __import__("time").sleep(0.5)
+        self.assertEqual({k: id(v) for k, v in self.service.workers.items()}, {k: id(v) for k, v in before.items()})
+        self.assertEqual(len(self.created), 3)
+
+    def test_site_wide_detector_settings_restart_only_cameras_that_inherit_them(self):
+        before = dict(self.service.workers)
+        config = copy.deepcopy(self.service.site.config)
+        config["detector"]["min_box_area"] = 0.001  # cam_backyard keeps its own value, so its effective settings do not change
+        self.service.site.replace({k: v for k, v in config.items() if not k.startswith("_")}, "tester", "detector settings")
+        self.wait_for(lambda: self.service.workers.get("cam_front") is not before["cam_front"])
+        self.assertIsNot(self.service.workers["cam_driveway"], before["cam_driveway"])
+        self.assertIs(self.service.workers["cam_backyard"], before["cam_backyard"])
+
+
 # ---- F08: diagnostics only reach local devices (all network calls mocked or on loopback) ----
 
 

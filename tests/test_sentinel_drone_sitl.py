@@ -180,6 +180,23 @@ class SitlIntegrationTests(unittest.TestCase):
         self.wait(manager, lambda: request.status == "completed", 180, "completed")
         self.landed(manager)
 
+    def test_4b_goto_past_a_reported_person_is_refused_before_any_command(self):
+        """Audit F10 with real flight-controller telemetry: the path from the aircraft's actual
+        position to a clear destination crosses a reported person, so nothing is sent."""
+        from sentinel.drone.base import FlightCommandRejected, map_point_to_geo
+        from sentinel.drone.mavlink import SitlMavlinkAdapter
+
+        manager = self.manager(SitlMavlinkAdapter(HUB, allow_flight_commands=True), person_standoff_m=10)
+        manager.people_areas = lambda: [{"source": "camera", "label": "Lawn", "map_polygon": [[19, 13], [21, 13], [21, 15], [19, 15]]}]
+        sent = []
+        manager.adapter.goto = lambda *args: sent.append(args)  # would be a MAVLink command; must never be reached
+        lat, lon = map_point_to_geo(ORIGIN, 36, 24)  # 17 m from the person, so only the path is the problem
+        with self.assertRaisesRegex(FlightCommandRejected, "path_near_person"):
+            manager.command("goto", "operator", {"lat": lat, "lon": lon, "altitude_m": 12})
+        self.assertEqual(sent, [])
+        self.assertFalse(manager.adapter.telemetry().in_air)
+        self.assertIn("drone_goto_refused", [row["action"] for row in self.store.list_audit(50)])
+
     def test_5_link_loss_triggers_the_flight_controller_failsafe(self):
         from sentinel.drone.base import FlightCommandRejected
         from sentinel.drone.mavlink import SitlMavlinkAdapter

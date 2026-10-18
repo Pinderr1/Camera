@@ -86,6 +86,7 @@ class BrainMemory:
         self.store = store
         self.settings = settings
         self._protect, self._unprotect = protect, unprotect
+        self.gate: Callable[[], bool] = lambda: True  # False refuses writes (a stopping brain worker; BrainService sets it)
 
     # ---- owner text at rest --------------------------------------------------------
 
@@ -109,6 +110,8 @@ class BrainMemory:
     # ---- generic ---------------------------------------------------------------------
 
     def _put(self, record_id: str, kind: str, ref_id: str, created_ms: int, body: dict[str, Any]) -> bool:
+        if not self.gate():
+            return False
         return self.store.put_brain_record(record_id, kind, ref_id, created_ms, body)
 
     # ---- assessments --------------------------------------------------------------------
@@ -212,6 +215,8 @@ class BrainMemory:
     # ---- retention and deletion ---------------------------------------------------------------------
 
     def purge(self, now_ms: int) -> dict[str, int]:
+        if not self.gate():
+            return {}
         purged = {}
         for kind, days in self.settings.retention_days.items():
             purged[kind] = self.store.delete_brain_records(kind, before_ms=now_ms - int(days * DAY_MS))
