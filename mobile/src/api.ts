@@ -51,7 +51,11 @@ export class HubClient {
   home = () => this.request("GET", "/api/v1/app/home");
   me = () => this.request("GET", "/api/v1/app/me");
   chatHistory = () => this.request<any[]>("GET", "/api/v1/app/chat?limit=200");
-  chat = (text: string) => this.request("POST", "/api/v1/app/chat", { text }, 30_000);
+  // An AI answer can take a few tool rounds; the hub gives up on the AI after its own deadline and answers locally.
+  chat = (text: string) => this.request("POST", "/api/v1/app/chat", { text }, 60_000);
+  ai = () => this.request("GET", "/api/v1/app/ai");
+  notes = () => this.request<any[]>("GET", "/api/v1/app/notes");
+  deleteNote = (id: string) => this.request("DELETE", `/api/v1/app/notes/${id}`);
   confirmProposal = (id: string, decision: "confirm" | "cancel") => this.request("POST", `/api/v1/app/proposals/${id}/${decision}`);
   answer = (questionId: string, replyId: string) => this.request("POST", `/api/v1/app/questions/${questionId}/answer`, { reply_id: replyId });
   incidents = () => this.request<any[]>("GET", "/api/v1/app/incidents?limit=50");

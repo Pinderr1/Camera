@@ -54,6 +54,8 @@ Run commands, read files, change router, firewall, computer or camera network se
 
 ### DeepSeek (default external choice)
 
+The same key also serves the phone's Guardian conversation when the owner turns that on separately (Guide → Assistant settings → Phone Guardian AI; see [interactive.md](interactive.md#conversation-ai-deepseek)). The Guide and the Guardian each have their own switch.
+
 1. Put the key on the hub, never in the browser or the config file. Either:
    - open **Guide → Assistant settings**, choose **DeepSeek**, paste the key into **DeepSeek API key** and Save (stored in the DPAPI-encrypted credential store as `assistant.deepseek_api_key`; write-only: it is never shown again or returned by the API), or
    - set `DEEPSEEK_API_KEY` in the environment of the Sentinel service (it is used as is and never copied to disk).

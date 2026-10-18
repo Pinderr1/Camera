@@ -149,6 +149,8 @@ def build_provider(settings: dict[str, Any], secret: Any = lambda name: None) ->
                       "Sentinel's built-in guide is answering.")
     common = {"api_key": key, "model": model_for(name, settings.get("model")), "effort": settings.get("effort", "low"),
               "timeout_s": float(settings.get("timeout_s", 60)), "base_url": settings.get("base_url")}
+    if settings.get("max_tokens"):  # the Guardian conversation caps its answers lower than the Guide
+        common["max_tokens"] = int(settings["max_tokens"])
     try:
         if name == "deepseek":
             from .deepseek import DeepSeekProvider

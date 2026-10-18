@@ -21,12 +21,14 @@ export function SettingsScreen({ client, pushNote, onVoice, onUnpaired }: {
   const theme = useTheme();
   const [settings, setSettings] = useState<any>(null);
   const [memory, setMemory] = useState<any>(null);
+  const [ai, setAi] = useState<any>(null);
   const [message, setMessage] = useState("");
   const input = { borderWidth: 1, borderColor: theme.border, borderRadius: 8, padding: 8, color: theme.text, width: 80, marginRight: 8 };
 
   const load = () => {
     client.settings().then(setSettings).catch((error) => setMessage((error as Error).message));
     client.memory().then(setMemory).catch(() => undefined);
+    client.ai().then(setAi).catch(() => undefined);
   };
   useEffect(load, [client]);
 
@@ -109,6 +111,21 @@ export function SettingsScreen({ client, pushNote, onVoice, onUnpaired }: {
           ))}
         </View>
       </Card>
+      {ai ? (
+        <Card>
+          <Label bold size={17}>Conversation AI</Label>
+          <Label>{ai.mode === "ai" ? `Answers come from ${ai.provider_display || "DeepSeek"} (${ai.model}), through your hub.`
+            : "Answers come from Sentinel on your hub."}</Label>
+          {ai.reason ? <Label muted>{ai.reason}</Label> : null}
+          {(ai.setup || []).map((step: string, index: number) => <Label key={index} muted>{index + 1}. {step}</Label>)}
+          {ai.usage_today && ai.configured_provider !== "none" ? (
+            <Label muted>Today: {ai.usage_today.turns} questions, {(ai.usage_today.input_tokens + ai.usage_today.cached_input_tokens + ai.usage_today.output_tokens).toLocaleString()} of {ai.limits.daily_token_limit.toLocaleString()} tokens
+              {ai.limits.prices_set ? `, about ${ai.usage_today.estimated_cost.toFixed(3)} spent` : ""}.</Label>
+          ) : null}
+          {(ai.privacy || []).map((line: string, index: number) => <Label key={`p${index}`} muted size={12}>{line}</Label>)}
+          <Label muted size={12}>The AI key stays on the hub. Turning the AI on or off is done on the hub (Guide → Assistant settings).</Label>
+        </Card>
+      ) : null}
       <Card>
         <Label bold size={17}>Voice</Label>
         <View style={[styles.row, { justifyContent: "space-between" }]}><Label>Speak Sentinel's replies</Label>
@@ -133,6 +150,13 @@ export function SettingsScreen({ client, pushNote, onVoice, onUnpaired }: {
                 <Button label="Delete" onPress={() => client.deleteWeekly(weekly.standing_id).then(load)} />
               </View>
             ))}
+            <Label>Notes you asked me to remember: {(memory.owner_confirmed_preferences.notes || []).length}</Label>
+            {(memory.owner_confirmed_preferences.notes || []).map((note: any) => (
+              <View key={note.note_id} style={styles.row}>
+                <Label muted>“{note.text}”</Label>
+                <Button label="Delete" onPress={() => client.deleteNote(note.note_id).then(load)} />
+              </View>
+            ))}
             <Label>Learned routines: {(memory.learned_routines.baselines || []).length} places (counts by place and hour, nobody tracked)</Label>
             <Label>Your feedback: {memory.owner_feedback.length} answers</Label>
             <View style={styles.row}>
@@ -140,6 +164,7 @@ export function SettingsScreen({ client, pushNote, onVoice, onUnpaired }: {
               <Button label="Delete feedback" onPress={() => forget("feedback", "your feedback")} />
               <Button label="Delete routines" onPress={() => forget("routine", "learned routines")} />
               <Button label="Delete weekly visits" onPress={() => forget("weekly_visits", "weekly visit preferences")} />
+              <Button label="Delete notes" onPress={() => forget("notes", "the notes you asked me to remember")} />
             </View>
           </>
         ) : null}

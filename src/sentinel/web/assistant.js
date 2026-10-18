@@ -348,6 +348,41 @@ $("#guide-settings").addEventListener("submit", async (event) => {
   }
 });
 
+// The phone's Guardian conversation can use DeepSeek too (same key, its own switch and limits).
+async function loadGuardianAI() {
+  const form = $("#guardian-ai-settings");
+  try {
+    const s = await api("/app/ai/settings");
+    form.enabled.checked = s.settings.provider === "deepseek";
+    form.daily_token_limit.value = s.settings.daily_token_limit || s.limits?.daily_token_limit || 300000;
+    const usage = s.usage_today ? ` Today: ${s.usage_today.turns} questions, ${s.usage_today.input_tokens + s.usage_today.cached_input_tokens + s.usage_today.output_tokens} tokens.` : "";
+    $("#guardian-ai-status").textContent = (s.mode === "ai" ? `Answers come from DeepSeek (${s.model}).` : "Answers come from this hub.")
+      + (s.reason && s.settings.provider !== "none" ? ` ${s.reason}` : "") + usage;
+  } catch (error) {
+    $("#guardian-ai-status").textContent = error.message;
+  }
+}
+$("#guardian-ai-settings").addEventListener("submit", async (event) => {
+  event.preventDefault();
+  const form = event.currentTarget;
+  const body = { provider: form.enabled.checked ? "deepseek" : "none" };
+  if (form.daily_token_limit.value) body.daily_token_limit = Number(form.daily_token_limit.value);
+  if (form.api_key.value.trim()) body.api_key = form.api_key.value.trim();
+  if (body.provider === "deepseek") {
+    if (!confirm("The owner's phone messages and short summaries of what Sentinel recorded (times, areas, counts, incident explanations, camera status) will be sent to DeepSeek's service to answer. Video, pictures, face data, household members' names, passwords and the property location are never sent. Continue?")) return;
+    body.confirm_external = true;
+  }
+  try {
+    await api("/app/ai/settings", { method: "PUT", body: JSON.stringify(body) });
+    form.api_key.value = "";
+    toast("Phone Guardian AI saved", "", "info");
+    loadGuardianAI();
+  } catch (error) {
+    toast("Not saved", error.message);
+  }
+});
+loadGuardianAI();
+
 // Open on the guide for a first run (no cameras yet) or an installation in progress, unless the person
 // already chose a tab. A site that already has cameras and never used the journey keeps its Live view.
 (async () => {

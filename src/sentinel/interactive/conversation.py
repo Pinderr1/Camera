@@ -20,7 +20,12 @@ or network settings, or commands a drone.
 
 Context: each phone keeps a short conversational context (the incident, place,
 camera and time window last talked about) so follow-ups like "why?", "show me"
-or "what about yesterday?" work without repeating everything."""
+or "what about yesterday?" work without repeating everything.
+
+With `interactive.ai` on (ai.py), a language model answers instead, through
+tools that reuse these handlers. The safety guard (`_guard`: confirmations,
+drone, alerts-off and trust requests) always runs first and never reaches the
+model, and this deterministic conversation answers whenever the model can't."""
 
 from __future__ import annotations
 
@@ -42,6 +47,10 @@ VISIT_EVENT_TYPES = {"activity", "zone_entry", "dwell", "zone_approach", "repeat
 CATEGORY_WORDS = {"person": r"\b(any ?one|some ?one|any ?body|some ?body|people|person|persons|visitors?|guests?|stranger|man|woman|kids?|courier|delivery)\b",
                   "vehicle": r"\b(cars?|vehicles?|trucks?|vans?|motorcycles?)\b", "animal": r"\b(animals?|dogs?|cats?|deer|bears?|wildlife|coyotes?)\b"}
 WEEKDAYS = {"monday": 0, "tuesday": 1, "wednesday": 2, "thursday": 3, "friday": 4, "saturday": 5, "sunday": 6}
+TRUST_WORDS = r"\b(trust|enrol|enroll|whitelist|add (them|him|her) as|household member|always allow)\b"
+RELATIONS = (r"\b(my|our) (brother|sister|mother|mom|mum|father|dad|son|daughter|friend|neighbou?r|cleaner|nanny|gardener|cousin|aunt|uncle|"
+             r"grandma|grandpa|grandmother|grandfather|partner|boyfriend|girlfriend|in-laws?)\b")
+OFTEN = r"\b(often|regularly|a lot|all the time|usually|every (week|weekend|day)|most (days|weekends)|quite a bit)\b"
 HELP = ("I can tell you what's happening now, who came by (today, last night, yesterday, the last few hours), explain an alert, "
         "show a camera, note visitors you expect (\"two friends are coming tonight\"), take feedback (\"that was a false alarm\") "
         "and let you know if someone comes to an area (\"let me know if anyone approaches the backyard\").")
@@ -99,27 +108,59 @@ class GuardianChat:
         actor = f"app:{device['device_id']}"
         context = self._context(device["device_id"])
         words = _words(text)
-        reply = self._dispatch(text, words, context, actor)
+        reply = self._guard(text, words, context, actor)
+        note = ""
+        if reply is None and getattr(self.ix, "ai", None) is not None:
+            reply, note = self.ix.ai.respond(text, words, context, actor, device["device_id"])
+        if reply is None:
+            reply = self._dispatch(text, words, context, actor)
+        reply.setdefault("source", "local")
         reply.setdefault("cards", [])
         reply.setdefault("suggestions", [])
         reply.setdefault("sources", [])
-        reply["text"] = self._style(reply)
+        if not reply.get("composed"):  # a model's answer is already written (and checked); templates get the personality's layout
+            reply["text"] = self._style(reply)
+        if note:
+            reply["ai_note"] = note
+            reply["text"] = f"({note})\n{reply['text']}"
         if not neutral(reply["text"]):  # boundary 1 holds for every generated sentence; a failure here is a bug, never shown
             reply = {"intent": "error", "text": "I couldn't phrase that answer properly. Please open the Activity tab for the details.",
-                     "cards": [], "suggestions": [], "sources": reply["sources"]}
-        context["last_intent"] = reply["intent"]
+                     "cards": [], "suggestions": [], "sources": reply["sources"], "source": "local"}
+        context["last_intent"] = reply.get("last_intent") or reply["intent"]
         self._save_context(device["device_id"], context)
         return reply
 
-    def _dispatch(self, text: str, words: str, context: dict[str, Any], actor: str) -> dict[str, Any]:
-        question = text.rstrip().endswith("?") or re.search(r"^\s*(what|who|did|was|were|has|have|is|are|why|how|when|where|any|show|can)\b", words)
+    @staticmethod
+    def _is_question(text: str, words: str) -> bool:
+        return bool(text.rstrip().endswith("?") or re.search(r"^\s*(what|who|did|was|were|has|have|is|are|why|how|when|where|any|show|can|do|does|should)\b", words))
+
+    def _guard(self, text: str, words: str, context: dict[str, Any], actor: str) -> dict[str, Any] | None:
+        """Answered here, never by a language model: confirming or cancelling a proposal
+        (only the owner's own yes stores anything), drone, alerts-off and trust requests."""
+        question = self._is_question(text, words)
         pending = context.get("pending")
         if pending and not question:
-            if re.search(r"\b(yes|yeah|yep|confirm|save( it)?|ok(ay)?|do it|sure)\b", words):
+            if re.search(r"\b(yes|yeah|yep|confirm|save( it)?|ok(ay)?|do it|sure|please do)\b", words):
                 return self.confirm(pending["id"], context, actor)
             if re.search(r"\b(no|nope|cancel|don'?t|never ?mind|forget it)\b", words):
                 context.pop("pending", None)
                 return {"intent": "proposal_cancelled", "text": "Okay, I haven't saved anything."}
+        if re.search(r"\b(drone|fly|launch|take ?off)\b", words):
+            # Boundary 7: conversation never moves an aircraft.
+            return {"intent": "drone", "text": "I can't command the drone from the chat. Sentinel can only request an inspection, and a person "
+                                               "approves it on the Drone tab; the pilot or the flight controller flies it."}
+        if re.search(r"\b(turn|switch|shut) (off|down)\b|\b(disable|disarm|stop) (the )?(alerts?|cameras?|monitoring|recording|sentinel)\b", words):
+            return {"intent": "settings_change", "text": "I don't switch protections off from the chat. You can change the arm mode or alert "
+                                                         "sensitivity in Settings, where it asks you to confirm.",
+                    "suggestions": ["Open settings"]}
+        standing = re.search(r"\b(remember|from now on|usually|every (mon|tues|wednes|thurs|fri|satur|sun)day|on (mon|tues|wednes|thurs|fri|satur|sun)days)\b", words) \
+            and any(day in words for day in WEEKDAYS)
+        if re.search(TRUST_WORDS, words) and not question and not standing and self._open_question(context) is None:
+            return {"intent": "trust_request", "text": TRUST_EXPLANATION}
+        return None
+
+    def _dispatch(self, text: str, words: str, context: dict[str, Any], actor: str) -> dict[str, Any]:
+        question = self._is_question(text, words)
         declaration = None if question else parse_declaration(text, _now())
         open_question = self._open_question(context)
         # "Yes, they're my friends" answers the open question; "two friends are coming tonight" is a new declaration.
@@ -132,16 +173,8 @@ class GuardianChat:
             and any(day in words for day in WEEKDAYS)
         if not question and (standing or re.search(r"\b(weekdays|weekends|every day|daily)\b", words) and "remember" in words):
             return self._standing_visit(text, words, context)
-        if re.search(r"\b(trust|enrol|enroll|whitelist|add (them|him|her) as|household member|always allow)\b", words) and not question:
+        if re.search(TRUST_WORDS, words) and not question:
             return {"intent": "trust_request", "text": TRUST_EXPLANATION}
-        if re.search(r"\b(drone|fly|launch|take ?off)\b", words):
-            # Boundary 7: conversation never moves an aircraft.
-            return {"intent": "drone", "text": "I can't command the drone from the chat. Sentinel can only request an inspection, and a person "
-                                               "approves it on the Drone tab; the pilot or the flight controller flies it."}
-        if re.search(r"\b(turn|switch|shut) (off|down)\b|\b(disable|disarm|stop) (the )?(alerts?|cameras?|monitoring|recording|sentinel)\b", words):
-            return {"intent": "settings_change", "text": "I don't switch protections off from the chat. You can change the arm mode or alert "
-                                                         "sensitivity in Settings, where it asks you to confirm.",
-                    "suggestions": ["Open settings"]}
         feedback = self._feedback_label(words)
         if feedback and not question:
             return self._feedback(feedback, context, actor)
@@ -219,7 +252,8 @@ class GuardianChat:
                 zones.append(zone_id)
         for camera_id, camera in self.runtime.camera_configs.items():
             name = str(camera.get("name", camera_id)).lower()
-            if f" {name} " in words or name.replace(" ", "") in squashed or camera_id.replace("cam_", "") in squashed:
+            suffix = camera_id.replace("cam_", "")  # "cam_a" or "cam_1" would otherwise match any word with an a or a 1
+            if f" {name} " in words or name.replace(" ", "") in squashed or (len(suffix) >= 3 and suffix in squashed):
                 cameras.append(camera_id)
         if not zones:
             for phrase, zone_type in synonyms.items():
@@ -385,42 +419,59 @@ class GuardianChat:
                          f"({str(outage.get('kind', 'outage')).replace('_', ' ')}); activity then may have been missed.")
         return lines[:5]
 
+    def _visit_notes(self, visit: dict[str, Any], incidents: dict[str, dict[str, Any]]) -> list[str]:
+        """What stands out about one visit: routine rarity, a long stay, the brain's assessment or the incident."""
+        brain = self.runtime.brain
+        notes = []
+        if brain is not None:
+            expectation = brain.routine.expectation(visit["zones"][0], visit["category"], visit["first_ms"], self._zone_name(visit["zones"][0])) \
+                if visit["zones"] else {"status": "learning"}
+            if expectation["status"] == "rare":
+                notes.append("rarely seen there at that time")
+            if visit["longest_s"]:
+                stay = brain.routine.stay_expectation(visit["zones"][0], visit["category"], visit["longest_s"], visit["first_ms"])
+                if stay["status"] == "long":
+                    notes.append("longer stay than usual")
+        for incident_id in sorted(visit["incidents"]):
+            assessment = brain.memory.get_assessment(incident_id) if brain else None
+            if assessment and assessment["classification"] in ("unusual", "needs_attention", "urgent_review"):
+                notes.append(assessment["classification"].replace("_", " "))
+            elif incident_id in incidents:
+                notes.append(f"incident: {incidents[incident_id]['title']}")
+        return notes
+
+    def activity(self, since: int, until: int, categories: list[str], zone_ids: list[str] | None = None,
+                 unusual_only: bool = False) -> dict[str, Any]:
+        """Visits in a window (optionally in some areas), each with what stands out about it,
+        plus public passers-by and camera outages. Shared by the history answer and the AI's tools."""
+        visits, passers, sources = self._visits(since, until)
+        visits = [visit for visit in visits if visit["category"] in categories and (not zone_ids or set(visit["zones"]) & set(zone_ids))]
+        incidents = {i["incident_id"]: i for i in self.runtime.store.list_incidents(since_ms=since, limit=200) if i["opened_ms"] <= until}
+        now = _now()
+        rows = []
+        for visit in visits:
+            notes = self._visit_notes(visit, incidents)
+            if unusual_only and not notes:
+                continue
+            places = ", ".join(self._zone_name(z) for z in visit["zones"][:3]) or "the property"
+            stay = f", about {_duration(visit['longest_s'])}" if visit["longest_s"] >= 5 else ""
+            rows.append({"visit": visit, "notes": notes,
+                         "line": f"{_when(visit['first_ms'], now)} {visit['category']} at {places}{stay}" + (f" ({'; '.join(notes)})" if notes else "")})
+        return {"visits": visits, "rows": rows, "passers": 0 if zone_ids else passers, "event_ids": sources, "incidents": incidents,
+                "outages": self._outage_lines(since, until)}
+
     def _history(self, window: tuple[int, int, str], words: str, context: dict[str, Any]) -> dict[str, Any]:
         since, until, label = window
         context["window"] = list(window)
         categories = self._categories(words, ["person", "vehicle"])
         unusual_only = "unusual" in words or "strange" in words or "odd" in words
-        visits, passers, sources = self._visits(since, until)
-        visits = [visit for visit in visits if visit["category"] in categories]
-        brain = self.runtime.brain
-        now = _now()
-        details, flagged = [], 0
-        incidents = {i["incident_id"]: i for i in self.runtime.store.list_incidents(since_ms=since, limit=200) if i["opened_ms"] <= until}
-        for visit in visits:
-            notes = []
-            if brain is not None:
-                expectation = brain.routine.expectation(visit["zones"][0], visit["category"], visit["first_ms"], self._zone_name(visit["zones"][0])) \
-                    if visit["zones"] else {"status": "learning"}
-                if expectation["status"] == "rare":
-                    notes.append("rarely seen there at that time")
-                if visit["longest_s"]:
-                    stay = brain.routine.stay_expectation(visit["zones"][0], visit["category"], visit["longest_s"], visit["first_ms"])
-                    if stay["status"] == "long":
-                        notes.append("longer stay than usual")
-            for incident_id in sorted(visit["incidents"]):
-                assessment = brain.memory.get_assessment(incident_id) if brain else None
-                if assessment and assessment["classification"] in ("unusual", "needs_attention", "urgent_review"):
-                    notes.append(assessment["classification"].replace("_", " "))
-                elif incident_id in incidents:
-                    notes.append(f"incident: {incidents[incident_id]['title']}")
-            if unusual_only and not notes:
-                continue
-            flagged += bool(notes)
-            places = ", ".join(self._zone_name(z) for z in visit["zones"][:3]) or "the property"
-            stay = f", about {_duration(visit['longest_s'])}" if visit["longest_s"] >= 5 else ""
-            details.append(f"{_when(visit['first_ms'], now)} {visit['category']} at {places}{stay}" + (f" ({'; '.join(notes)})" if notes else ""))
-            if visit["incidents"]:
-                context["incident_id"] = sorted(visit["incidents"])[-1]
+        data = self.activity(since, until, categories, None, unusual_only)
+        visits, passers, sources, incidents = data["visits"], data["passers"], data["event_ids"], data["incidents"]
+        details = []
+        for row in data["rows"]:
+            details.append(row["line"])
+            if row["visit"]["incidents"]:
+                context["incident_id"] = sorted(row["visit"]["incidents"])[-1]
         shown = len(details)
         counts = {category: sum(1 for v in visits if v["category"] == category) for category in categories}
         if unusual_only:
@@ -438,7 +489,7 @@ class GuardianChat:
             caveats.append(f"{passers} more only passed on the street or sidewalk (counted, not followed).")
         if unusual_only and shown:
             caveats.append("Unusual is information, not a concern by itself.")
-        caveats += self._outage_lines(since, until)
+        caveats += data["outages"]
         if visits and visits[-1]["category"] == "vehicle":
             context["vehicle"] = {"zones": visits[-1]["zones"], "ms": visits[-1]["first_ms"]}
         return {"intent": "history", "text": text, "details": details[-12:], "caveats": caveats,
@@ -588,9 +639,31 @@ class GuardianChat:
     def _answer_question(self, question: dict[str, Any], text: str, context: dict[str, Any], actor: str) -> dict[str, Any]:
         result = self.runtime.brain.answer(question["question_id"], actor, text=text)
         context["incident_id"] = question["incident_id"]
-        return {"intent": "answer", "text": result["acknowledgement"], "sources": [{"question_id": question["question_id"], "incident_id": question["incident_id"]}],
-                "cards": [] if result["understood"] else [{"type": "question", "question": question}],
-                "household_members_changed": False}
+        reply = {"intent": "answer", "text": result["acknowledgement"], "sources": [{"question_id": question["question_id"], "incident_id": question["incident_id"]}],
+                 "cards": [] if result["understood"] else [{"type": "question", "question": question}],
+                 "household_members_changed": False}
+        offer = self.learning_offer(text) if result["reply_id"] == "expected" else None
+        if offer:  # "that's my brother, he visits quite often": offer to remember it, as context only
+            proposal = self.propose_note(offer, context)
+            reply["text"] += f" Should I remember that {offer[0].lower() + offer[1:]}?"
+            reply["cards"].append({"type": "proposal", "proposal": proposal})
+            reply["suggestions"] = ["Yes", "No"]
+        return reply
+
+    @staticmethod
+    def learning_offer(text: str) -> str | None:
+        """'my brother ... quite often' -> 'Your brother visits regularly' (a note to offer, never trust)."""
+        lowered = _words(text)
+        relation, often = re.search(RELATIONS, lowered), re.search(OFTEN, lowered)
+        if not relation or not often:
+            return None
+        return f"Your {relation.group(2)} visits regularly"
+
+    def propose_note(self, note: str, context: dict[str, Any]) -> dict[str, Any]:
+        """A note to remember is a proposal: nothing is stored until the owner says yes (or taps Save)."""
+        proposal = {"id": f"prop_{secrets.token_hex(4)}", "kind": "note", "created_ms": _now(), "params": {"text": note[:200]}}
+        context["pending"] = proposal
+        return proposal
 
     def _declare(self, proposal: dict[str, Any], context: dict[str, Any], actor: str) -> dict[str, Any]:
         """Temporary expected visits apply at once (Undo offered): they only shape advisory
@@ -676,4 +749,9 @@ class GuardianChat:
             standing = self.ix.add_standing_visit(pending["params"], actor)
             return {"intent": "proposal_confirmed", "text": "Saved. I'll treat visits at those times as usual context (never as trust).",
                     "cards": [{"type": "standing_visit", "standing": standing}]}
+        if pending["kind"] == "note":
+            note = self.ix.add_note(pending["params"], actor)
+            return {"intent": "proposal_confirmed", "text": "Saved. I'll keep that in mind when we talk; it doesn't change your alerts or trust anyone. "
+                                                            "You can delete it under Settings → Memory.",
+                    "cards": [{"type": "note", "note": note}]}
         raise KeyError(proposal_id)

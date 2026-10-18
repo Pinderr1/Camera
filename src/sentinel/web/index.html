@@ -69,6 +69,14 @@
               <label class="field checkbox"><input type="checkbox" name="share_network_details"> Send real network addresses to the AI (off: they are replaced by placeholders)</label>
               <button type="submit">Save</button>
             </form>
+            <form id="guardian-ai-settings" class="install-form" autocomplete="off">
+              <h4>Phone Guardian AI</h4>
+              <p class="small muted" id="guardian-ai-status">The phone conversation answers on this hub.</p>
+              <label class="field checkbox"><input type="checkbox" name="enabled"> Use DeepSeek for the phone conversation</label>
+              <label class="field">DeepSeek API key <input type="password" name="api_key" maxlength="200" autocomplete="new-password" placeholder="shared with the Guide; leave blank to keep"></label>
+              <label class="field">Daily token limit <input type="number" name="daily_token_limit" min="1000" step="1000"></label>
+              <button type="submit">Save</button>
+            </form>
           </details>
         </aside>
       </div>

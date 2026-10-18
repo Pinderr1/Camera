@@ -4,8 +4,14 @@ It turns what Sentinel already produces into what the owner's phone needs:
 - brain questions (`brain.question`), alerts (`notification`), assessment changes
   (`brain.incident`), coverage changes (`health`) and watch matches (`event`)
   become outbox items, and pushes when push is on;
-- the phone's conversation goes to `GuardianChat`;
-- temporary watches and owner-confirmed weekly visit preferences are kept here.
+- the phone's conversation goes to `GuardianChat` (and to `GuardianAI` first when
+  `interactive.ai` is on);
+- temporary watches, owner-confirmed weekly visit preferences and owner-confirmed
+  notes ("your brother visits regularly": conversation context, never trust) are
+  kept here;
+- proactive messages: a coverage notification, and repeated unusual activity in
+  one area (as often as the personality allows), become Guardian messages in the
+  conversation. Templates only, no AI call and no extra push.
 
 Threads: bus callbacks only enqueue (never block a camera thread; overflow is
 counted). One worker writes the outbox and sends pushes. If the phone is gone,
@@ -29,6 +35,9 @@ from .settings import InteractiveSettings
 
 log = logging.getLogger("sentinel.interactive")
 WATCH_EVENT_TYPES = {"activity", "zone_entry", "zone_approach", "dwell"}
+# Unusual assessments in one area within a day before the Guardian mentions it (None: never).
+REPEATED_UNUSUAL = {"quiet_security": None, "standard_guardian": 3, "companion_guardian": 2}
+MAX_NOTES = 50
 
 
 def _now() -> int:
@@ -36,7 +45,7 @@ def _now() -> int:
 
 
 class InteractiveService:
-    def __init__(self, runtime: Any, settings: InteractiveSettings, *, push_send=None) -> None:
+    def __init__(self, runtime: Any, settings: InteractiveSettings, *, push_send=None, ai_provider=None) -> None:
         self.runtime = runtime
         self.settings = settings
         store = runtime.store
@@ -44,6 +53,12 @@ class InteractiveService:
         self.outbox = AppOutbox(store, keep_days=settings.outbox_days)
         self.push = PushSender(settings.push, send=push_send)
         self.chat = GuardianChat(self)
+        self.ai = None
+        if settings.ai.get("provider", "none") != "none":
+            from .ai import AISettings, GuardianAI
+
+            self.ai = GuardianAI(self, AISettings.from_dict(settings.ai), provider=ai_provider)
+        self._unusual_told: set[tuple[str, str]] = set()  # (zone, day) already mentioned
         self._queue: queue.Queue = queue.Queue(maxsize=2000)
         self._unsubscribe = None
         self._thread: threading.Thread | None = None
@@ -142,8 +157,10 @@ class InteractiveService:
                         "actions": ["expected", "false_alarm", "not_sure", "investigate", "show_cameras"]}
                 self._deliver("alert", body, f"alert:{payload['incident_id']}:{payload['severity']}:{payload['kind']}", "alert")
             elif payload.get("kind") == "system":  # coverage lost / restored: people must know (boundary 10)
-                self._deliver("system", {"title": payload["title"], "text": payload["message"], "severity": payload["severity"],
-                                         "ms": payload["timestamp_ms"]}, f"system:{payload['timestamp_ms']}:{payload['title']}", "alert")
+                item = self._deliver("system", {"title": payload["title"], "text": payload["message"], "severity": payload["severity"],
+                                                "ms": payload["timestamp_ms"]}, f"system:{payload['timestamp_ms']}:{payload['title']}", "alert")
+                # Also said in the conversation (every personality), so "why?" and "what did I miss?" have something to follow.
+                self._say(f"{payload['title']}. {payload['message']}".strip(), "coverage", f"system:{item['seq']}")
         elif topic == "brain.incident":
             previous = self._classification.get(payload["incident_id"])
             if previous != payload["classification"] or payload.get("incident_status") == "closed":
@@ -153,6 +170,8 @@ class InteractiveService:
                 self._deliver("incident", {key: payload.get(key) for key in ("incident_id", "classification", "summary", "recommended_action",
                                                                                "recommended_text", "reasons", "question_id", "incident_status")},
                               f"incident:{payload['incident_id']}:{payload['classification']}:{payload.get('incident_status')}")
+                if payload["classification"] == "unusual":
+                    self._repeated_unusual(payload)
         elif topic == "health":
             if payload.get("state") != self._coverage_state:
                 self._coverage_state = payload.get("state", "")
@@ -162,6 +181,38 @@ class InteractiveService:
         elif topic == "brain.owner_response":
             self._deliver("answered", {"question_id": payload["question_id"], "incident_id": payload["incident_id"], "reply_id": payload["reply_id"]},
                           f"answered:{payload['question_id']}:{payload.get('ms')}")
+
+    # ---- proactive messages (templates from recorded data; no AI call, no extra push) ------------------------
+
+    def _say(self, text: str, topic: str, dedupe_key: str) -> dict[str, Any] | None:
+        brain = self.runtime.brain
+        if brain is None or not text:
+            return None
+        now = _now()
+        message = brain.memory.add_message({"message_id": f"m_{now}_p_{secrets.token_hex(3)}", "incident_id": "", "created_ms": now,
+                                            "role": "guardian", "kind": "proactive", "topic": topic, "text": text, "source": "local"}, owner_text=False)
+        self._deliver("chat", {"message_ids": [message["message_id"]], "proactive": topic}, dedupe_key)
+        return message
+
+    def _repeated_unusual(self, assessment: dict[str, Any]) -> None:
+        """Several unusual visits to one area within a day are worth one mention (information only), as
+        often as the personality allows: Quiet Security never, Standard from the third, Companion from the second."""
+        threshold = REPEATED_UNUSUAL.get(self.preferences().get("personality", "standard_guardian"))
+        brain = self.runtime.brain
+        if threshold is None or brain is None:
+            return
+        since = assessment["assessed_ms"] - 86_400_000
+        recent = [row for row in brain.memory.list_assessments(since_ms=since, classification="unusual", limit=200)]
+        day = datetime.fromtimestamp(assessment["assessed_ms"] / 1000).strftime("%Y-%m-%d")
+        for zone_id in assessment.get("zones", [])[:3]:
+            count = len({row["incident_id"] for row in recent if zone_id in row.get("zones", [])})
+            if count < threshold or (zone_id, day) in self._unusual_told:
+                continue
+            self._unusual_told.add((zone_id, day))
+            name = self.runtime.zones.get(zone_id, {}).get("name", zone_id)
+            self._say(f"{count} times since yesterday at this time there was activity at {name} at hours when that is rarely seen there. "
+                      f"That is information, not a concern by itself. Ask me \"what happened at the {name.lower()}?\" for the details.",
+                      "repeated_unusual", f"unusual:{zone_id}:{day}")
 
     def _question(self, question: dict[str, Any]) -> None:
         self._deliver("question", {"question_id": question["question_id"], "incident_id": question["incident_id"], "text": question["text"],
@@ -272,6 +323,34 @@ class InteractiveService:
             standing["last_day"] = day
             self.runtime.store.put_brain_record(standing["standing_id"], "app_standing", "", standing["created_ms"], standing)
 
+    # ---- owner-confirmed notes (conversation context only) -------------------------------------------------
+
+    def add_note(self, params: dict[str, Any], actor: str) -> dict[str, Any]:
+        """Stored only after the owner's confirmation (GuardianChat.confirm). A note is context for
+        later conversations; it never identifies, enrolls or trusts anyone and never changes alerts."""
+        brain = self.runtime.brain
+        text = " ".join(str(params.get("text", "")).split())[:200]
+        if not text or brain is None:
+            raise ValueError("nothing to remember")
+        if len(self.runtime.store.list_brain_records("app_note", limit=MAX_NOTES + 1)) >= MAX_NOTES:
+            raise ValueError(f"at most {MAX_NOTES} notes; delete some under Settings → Memory")
+        now = _now()
+        note = {"note_id": f"note_{secrets.token_hex(4)}", "created_ms": now, "confirmed_by": actor, "text": brain.memory.seal(text)}
+        self.runtime.store.put_brain_record(note["note_id"], "app_note", "", now, note)
+        self.runtime.store.audit(actor, "app_note_saved", {"note_id": note["note_id"]})
+        return {"note_id": note["note_id"], "created_ms": now, "text": text}
+
+    def notes(self) -> list[dict[str, Any]]:
+        brain = self.runtime.brain
+        rows = self.runtime.store.list_brain_records("app_note", limit=MAX_NOTES)
+        return [{"note_id": row["note_id"], "created_ms": row["created_ms"], "text": brain.memory.open(row.get("text")) if brain else ""} for row in rows]
+
+    def delete_note(self, note_id: str, actor: str) -> None:
+        if self.runtime.store.get_brain_record(note_id) is None or not note_id.startswith("note_"):
+            raise KeyError(note_id)
+        self.runtime.store.delete_brain_records("app_note", record_id=note_id)
+        self.runtime.store.audit(actor, "app_note_deleted", {"note_id": note_id})
+
     # ---- memory review (what Sentinel keeps, by kind) ------------------------------------------------------
 
     def memory_overview(self) -> dict[str, Any]:
@@ -284,7 +363,7 @@ class InteractiveService:
             log.warning("household members not listed: %s", error)
         return {
             "temporary_instructions": {"expected_visits": brain.expected_visits() if brain else [], "watches": self.watches()},
-            "owner_confirmed_preferences": {"weekly_visits": self.standing_visits(), "interaction": self.preferences()},
+            "owner_confirmed_preferences": {"weekly_visits": self.standing_visits(), "notes": self.notes(), "interaction": self.preferences()},
             "verified_identity": {"household_members": members,
                                   "note": "Household members are added only by enrollment with their consent; a chat reply never adds anyone."},
             "learned_routines": brain.routine_view() if brain else {},
@@ -296,4 +375,4 @@ class InteractiveService:
     def status(self) -> dict[str, Any]:
         return {"enabled": True, "devices": len(self.devices.list()), "outbox_head": self.outbox.seq, "push": {"provider": self.push.provider,
                 "content": self.push.content, "sent": self.push.sent, "failed": self.push.failed}, "dropped": self.dropped, "errors": self.errors,
-                "brain": self.runtime.brain is not None}
+                "brain": self.runtime.brain is not None, "ai": self.ai.status() if self.ai else {"configured_provider": "none", "mode": "local"}}

@@ -48,6 +48,7 @@ Expect small fixes when you first install it: package versions, and types under 
 | Screen | What it does |
 | --- | --- |
 | Guardian | The conversation, including the Guardian's questions with quick replies, suggestions, camera pictures and confirmations ("Save" / "Undo"). There is a microphone button, and spoken replies are optional. |
+| Conversation AI | When the owner turns on DeepSeek on the hub, answers come from it through the hub (the key never reaches the phone); each answer says "answered with DeepSeek", a "Sentinel is checking…" bubble shows while it works, and Settings shows the mode, today's usage and what is shared. Without it, or when it is unavailable, the hub answers as before. |
 | Activity | What's happening now, camera coverage ("AI monitoring verified on N of M cameras"), questions waiting, incidents with the Guardian's assessment and reasons, camera pictures (refreshed every 5 s while open), and temporary instructions with Cancel. |
 | Incident | What was observed (and what was only inferred), why it was assessed that way, evidence (snapshot, clip), and the answer buttons: Expected visitors, Friends or family, False alarm, Not sure, Investigate, Real concern. |
 | Settings | Guardian personality, quiet hours, alert sensitivity and arm mode (both ask you to confirm), voice, conversation memory and deletion, household members (consent withdrawal only), and unpairing. |

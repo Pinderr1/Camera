@@ -22,6 +22,9 @@ class InteractiveSettings:
     # Push through Expo's service (Apple/Google underneath) is off unless the owner turns it on:
     # it sends notification text off the hub. "minimal" sends no place, time or description.
     push: dict[str, Any] = field(default_factory=lambda: {"provider": "none", "content": "minimal"})
+    # The conversation's language model (ai.py). Off ("none") until the owner chooses DeepSeek: turning it on
+    # sends the owner's messages and summaries of recorded activity (never video, pictures or names) to it.
+    ai: dict[str, Any] = field(default_factory=lambda: {"provider": "none"})
 
     @classmethod
     def from_dict(cls, data: dict[str, Any] | None) -> "InteractiveSettings":
@@ -30,6 +33,8 @@ class InteractiveSettings:
         values = {key: value for key, value in data.items() if key in known}
         if "push" in values:
             values["push"] = {"provider": "none", "content": "minimal"} | dict(values["push"])
+        if "ai" in values:
+            values["ai"] = {"provider": "none"} | dict(values["ai"] or {})
         return cls(**values)
 
 
@@ -53,6 +58,10 @@ def validate_interactive(config: dict[str, Any], errors: list[str]) -> None:
             value = block[key]
             if isinstance(value, bool) or not isinstance(value, (int, float)) or not low <= value <= high:
                 errors.append(f"interactive.{key} must be a number from {low} to {high}")
+    if "ai" in block:
+        from .ai import validate_ai
+
+        validate_ai(block["ai"], errors)
     push = block.get("push", {})
     if not isinstance(push, dict):
         errors.append("interactive.push must be an object")

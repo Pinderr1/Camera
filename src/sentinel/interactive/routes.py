@@ -15,6 +15,8 @@ false (or the brain is off) every route answers 409."""
 
 from __future__ import annotations
 
+import copy
+import re
 import secrets
 import time
 from typing import Any, Literal
@@ -83,13 +85,27 @@ class ConfirmBody(Strict):
     confirm: bool = False
 
 
+class AISettingsBody(Strict):
+    """The owner on the hub: which AI answers the phone conversation, its limits, and the DeepSeek key
+    (stored in the credential store shared with the Guide, never in the config or a response)."""
+    provider: Literal["none", "deepseek"] | None = None
+    model: str | None = Field(default=None, max_length=60)
+    api_key: str | None = Field(default=None, max_length=200)
+    forget_api_key: bool = False
+    daily_token_limit: int | None = Field(default=None, ge=1000, le=50_000_000)
+    daily_spend_limit: float | None = None
+    prices_per_million_tokens: dict[str, float] | None = None
+    max_requests_per_hour: int | None = Field(default=None, ge=1, le=1000)
+    confirm_external: bool = False  # required to turn DeepSeek on: the owner's messages and activity summaries leave the hub
+
+
 class _Holder:
     def __init__(self) -> None:
         self.instance = None
         self.settings: InteractiveSettings | None = None
 
 
-def add_routes(app: FastAPI, service: Any, require_auth: Any, *, push_send=None) -> None:
+def add_routes(app: FastAPI, service: Any, require_auth: Any, *, push_send=None, ai_provider=None) -> None:
     runtime = service.runtime
     holder = _Holder()
     app.state.interactive = holder
@@ -104,7 +120,7 @@ def add_routes(app: FastAPI, service: Any, require_auth: Any, *, push_send=None)
         if wanted and holder.instance is None:
             from .service import InteractiveService
 
-            holder.instance = InteractiveService(runtime, settings, push_send=push_send)
+            holder.instance = InteractiveService(runtime, settings, push_send=push_send, ai_provider=ai_provider)
             holder.settings = settings
             holder.instance.start()
         return holder.instance
@@ -319,7 +335,8 @@ def add_routes(app: FastAPI, service: Any, require_auth: Any, *, push_send=None)
                              "sign-in forms on the hub.\n" + reply["text"])
         guardian = b.memory.add_message({"message_id": f"m_{now + 1}_g_{tag}", "incident_id": "", "created_ms": now + 1,
                                          "role": "guardian", "kind": "chat", "text": reply["text"], "intent": reply["intent"], "cards": reply["cards"],
-                                         "suggestions": reply["suggestions"]}, owner_text=False)
+                                         "suggestions": reply["suggestions"], "source": reply.get("source", "local"),
+                                         "provider": reply.get("provider", "")}, owner_text=False)
         instance.outbox.append("chat", {"message_ids": [owner["message_id"], guardian["message_id"]], "device_id": device["device_id"]}, "")
         return {"owner": {"message_id": owner["message_id"], "text": text, "created_ms": now}, "reply": guardian | reply}
 
@@ -339,6 +356,60 @@ def add_routes(app: FastAPI, service: Any, require_auth: Any, *, push_send=None)
             raise HTTPException(status_code=404, detail="no such proposal (it may have expired)") from None
         instance.chat._save_context(device["device_id"], context)
         return reply
+
+    # ---- the conversation's AI ---------------------------------------------------------------------------
+
+    def ai_status() -> dict[str, Any]:
+        instance = current()
+        if instance is not None and instance.ai is not None:
+            return instance.ai.status()
+        from .ai import PRIVACY, SETUP
+
+        configured = ((runtime.config.get("interactive") or {}).get("ai") or {}).get("provider", "none")
+        return {"configured_provider": configured, "mode": "local", "provider": None, "model": None, "setup": SETUP, "privacy": PRIVACY,
+                "reason": "The Guardian conversation answers on the hub; no AI service is selected." if instance is not None
+                          else "The Interactive Guardian is off."}
+
+    @app.get("/api/v1/app/ai")
+    def app_ai(_: dict = Depends(device_auth)) -> dict[str, Any]:
+        """For the phone: whether answers come from DeepSeek or the hub, why, and how the owner sets it up (on the hub)."""
+        return ai_status()
+
+    @app.get("/api/v1/app/ai/settings")
+    def get_ai_settings(_: str = Depends(require_auth)) -> dict[str, Any]:
+        return ai_status() | {"settings": {"provider": "none"} | dict((runtime.config.get("interactive") or {}).get("ai") or {})}
+
+    @app.put("/api/v1/app/ai/settings")
+    def put_ai_settings(body: AISettingsBody, who: str = Depends(require_auth)) -> dict[str, Any]:
+        from ..assistant.provider import PROVIDER_KEYS
+        from ..site_config import SiteConfigError
+
+        changes = body.model_dump(exclude_unset=True)
+        api_key = str(changes.pop("api_key", None) or "").strip()
+        forget = changes.pop("forget_api_key", False)
+        confirmed = changes.pop("confirm_external", False)
+        config = {key: value for key, value in copy.deepcopy(service.site.config).items() if not key.startswith("_")}
+        block = dict(config.get("interactive") or {})
+        ai = {"provider": "none"} | dict(block.get("ai") or {})
+        if changes.get("provider") == "deepseek" and ai.get("provider") != "deepseek" and not confirmed:
+            raise HTTPException(status_code=428, detail="turning DeepSeek on sends your chat messages and summaries of recorded activity to "
+                                                        "DeepSeek's service (never video, pictures, names, passwords or the location); "
+                                                        "send confirm_external: true")
+        ai.update({key: value for key, value in changes.items() if key != "model" or value})
+        block["ai"] = ai
+        config["interactive"] = block
+        if api_key and not re.fullmatch(r"[A-Za-z0-9_\-]{20,200}", api_key):
+            raise HTTPException(status_code=400, detail="that does not look like an API key")
+        try:
+            service.site.replace(config, who, "guardian AI settings saved")
+        except SiteConfigError as error:
+            raise HTTPException(status_code=400, detail=str(error)) from None
+        if api_key:
+            runtime.secrets.set(PROVIDER_KEYS["deepseek"][1], api_key)
+        if forget:
+            runtime.secrets.delete(PROVIDER_KEYS["deepseek"][1])
+        runtime.store.audit(who, "app_ai_settings", {"provider": ai["provider"], "key_saved": bool(api_key), "key_forgotten": bool(forget)})
+        return get_ai_settings(who)
 
     # ---- temporary instructions and preferences ---------------------------------------------------------
 
@@ -377,6 +448,18 @@ def add_routes(app: FastAPI, service: Any, require_auth: Any, *, push_send=None)
             raise HTTPException(status_code=404, detail="unknown preference") from None
         return {"ok": True}
 
+    @app.get("/api/v1/app/notes")
+    def notes(_: dict = Depends(device_auth)) -> list[dict[str, Any]]:
+        return ix().notes()
+
+    @app.delete("/api/v1/app/notes/{note_id}")
+    def delete_note(note_id: str, device: dict = Depends(device_auth)) -> dict[str, bool]:
+        try:
+            ix().delete_note(note_id, actor(device))
+        except KeyError:
+            raise HTTPException(status_code=404, detail="unknown note") from None
+        return {"ok": True}
+
     @app.get("/api/v1/app/settings")
     def get_settings(device: dict = Depends(device_auth)) -> dict[str, Any]:
         instance = ix()
@@ -404,13 +487,16 @@ def add_routes(app: FastAPI, service: Any, require_auth: Any, *, push_send=None)
         return ix().memory_overview()
 
     @app.delete("/api/v1/app/memory/{layer}")
-    def forget(layer: Literal["conversation", "feedback", "routine", "expected_visits", "assessments", "watches", "weekly_visits"],
+    def forget(layer: Literal["conversation", "feedback", "routine", "expected_visits", "assessments", "watches", "weekly_visits",
+                              "notes"],
                device: dict = Depends(device_auth)) -> dict[str, Any]:
         instance = ix()
         if layer == "watches":
             return {"watches": runtime.store.delete_brain_records("app_watch")}
         if layer == "weekly_visits":
             return {"weekly_visits": runtime.store.delete_brain_records("app_standing")}
+        if layer == "notes":
+            return {"notes": runtime.store.delete_brain_records("app_note")}
         if layer == "conversation":
             runtime.store.delete_brain_records("app_context")
         return brain().forget(layer, actor(device)) | {"by": instance.devices.public(device)["name"]}

@@ -12,7 +12,9 @@ import { Button, Card, Chip, Label, styles, useTheme } from "../ui";
 import { recognizer, speak, stripWakeWord, type VoicePrefs } from "../voice";
 
 type Message = { message_id: string; role: "owner" | "guardian"; kind: string; text: string; created_ms: number; cards?: any[];
-                 suggestions?: string[]; question_id?: string; pending?: boolean };
+                 suggestions?: string[]; question_id?: string; pending?: boolean; source?: string; provider?: string };
+
+const THINKING: Message = { message_id: "thinking", role: "guardian", kind: "thinking", text: "Sentinel is checking…", created_ms: 0 };
 
 export function ChatScreen({ client, refreshKey, openQuestions, voice, openIncident, openCameras, onChanged }: {
   client: HubClient; refreshKey: number; openQuestions: any[]; voice: VoicePrefs; openIncident: (id: string) => void; openCameras: () => void;
@@ -100,6 +102,16 @@ export function ChatScreen({ client, refreshKey, openQuestions, voice, openIncid
         );
       case "incident":
         return <Button key={index} label="Open incident" onPress={() => openIncident(card.incident_id)} />;
+      case "question":  // the AI (or an unclear reply) asks the owner to choose: only a tap records the answer
+        return (
+          <View key={index} style={styles.row}>
+            {(card.question.quick_replies || []).map((reply: any) => (
+              <Button key={reply.id} label={reply.label} onPress={() => act(() => client.answer(card.question.question_id, reply.id))} />
+            ))}
+          </View>
+        );
+      case "note":
+        return <Button key={index} label="Forget this" onPress={() => act(() => client.deleteNote(card.note.note_id).then(() => ({ text: "Forgotten." })))} />;
       default:
         return null;
     }
@@ -112,7 +124,7 @@ export function ChatScreen({ client, refreshKey, openQuestions, voice, openIncid
       <View style={{ alignItems: mine ? "flex-end" : "flex-start", marginVertical: 4 }}>
         <View style={{ maxWidth: "88%", backgroundColor: mine ? theme.accent : theme.card, borderColor: theme.border, borderWidth: mine ? 0 : 1,
                        borderRadius: 14, padding: 12, opacity: item.pending ? 0.6 : 1 }}>
-          <Text style={{ color: mine ? "#fff" : theme.text, fontSize: 15, lineHeight: 21 }}>{item.text}</Text>
+          <Text style={{ color: mine ? "#fff" : theme.text, fontSize: 15, lineHeight: 21, fontStyle: item.kind === "thinking" ? "italic" : "normal" }}>{item.text}</Text>
           {(item.cards || []).map(renderCard)}
           {question ? (
             <View style={styles.row}>
@@ -126,14 +138,16 @@ export function ChatScreen({ client, refreshKey, openQuestions, voice, openIncid
             <View style={styles.row}>{item.suggestions.map((s) => <Chip key={s} label={s} onPress={() => (s === "Show cameras" ? openCameras() : send(s))} />)}</View>
           ) : null}
         </View>
-        <Label muted size={11}>{clock(item.created_ms)}</Label>
+        {item.kind !== "thinking" ? (
+          <Label muted size={11}>{clock(item.created_ms)}{!mine && item.source === "ai" ? ` · answered with ${item.provider === "deepseek" ? "DeepSeek" : "AI"}` : ""}</Label>
+        ) : null}
       </View>
     );
   }
 
   return (
     <KeyboardAvoidingView behavior={Platform.OS === "ios" ? "padding" : undefined} style={{ flex: 1 }} keyboardVerticalOffset={90}>
-      <FlatList ref={list} data={messages} keyExtractor={(m) => m.message_id} renderItem={renderItem} contentContainerStyle={{ padding: 12 }}
+      <FlatList ref={list} data={busy ? [...messages, THINKING] : messages} keyExtractor={(m) => m.message_id} renderItem={renderItem} contentContainerStyle={{ padding: 12 }}
         onContentSizeChange={() => list.current?.scrollToEnd({ animated: true })}
         ListEmptyComponent={<Card><Label>Ask me anything about your property, for example "What's happening outside?" or "Did anyone come by today?"</Label></Card>} />
       {voiceNote ? <Label muted>{voiceNote}</Label> : null}
