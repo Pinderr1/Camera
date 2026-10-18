@@ -82,14 +82,22 @@ def assess_activity(observation: dict[str, Any], *, zones: dict[str, dict[str, A
             "recommended_action": "include_in_summary" if classification == "unusual" else "log_only"}
 
 
-def people_seen_together(events: list[dict[str, Any]], people: list[str]) -> int:
+def people_seen_together(events: list[dict[str, Any]], people: list[str], presence: dict[str, tuple[int, int]] | None = None) -> int:
     """The most people certainly present at once: the largest number of person subjects
     whose sightings overlap in time. Sightings that never overlap may be one person lost
     and found again, so they are not counted twice, and subjects the correlator could not
-    tell apart (`ambiguous_with`) count as one. A cautious lower bound, never a guess high."""
+    tell apart (`ambiguous_with`) count as one. A cautious lower bound, never a guess high.
+
+    `presence`: the tracker's first and last sighting of each subject (subject id ->
+    (first_ms, last_ms)). Events alone under-state presence: a person already counted
+    in a zone produces no new event while they stay, so without it two people waiting
+    on the porch when a third arrives could look like they had already left."""
     spans: dict[str, list[int]] = {}
     links: dict[str, set[str]] = {}
     wanted = set(people)
+    for site, (first, last) in (presence or {}).items():
+        if site in wanted:
+            spans[site] = [int(first), int(last)]
     for event in events:
         site = event.get("site_track_id")
         if site not in wanted:
@@ -135,6 +143,7 @@ def assess(
     feedback: list[dict[str, Any]],
     arm_mode: str,
     alert: dict[str, Any] | None = None,
+    presence: dict[str, tuple[int, int]] | None = None,
 ) -> dict[str, Any]:
     events = sorted(events, key=lambda event: event["timestamp_ms"])
     at_ms = int(incident.get("updated_ms") or (events[-1]["timestamp_ms"] if events else 0))
@@ -222,7 +231,7 @@ def assess(
     expected_visit = matching[0] if matching else None
     # Head count against the declaration: only people seen at the same time are certainly different people.
     # One person lost and found again becomes a second subject, so the plain subject count may double-count.
-    together = people_seen_together(events, people)
+    together = people_seen_together(events, people, presence)
     declared = expected_visit.people if expected_visit is not None else None
     too_many = declared is not None and together > declared
     maybe_more = declared is not None and not too_many and len(people) > declared

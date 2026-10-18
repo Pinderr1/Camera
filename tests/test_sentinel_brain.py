@@ -884,6 +884,28 @@ class AuditF15Tests(unittest.TestCase):
         finally:
             runtime.close()
 
+    def test_people_who_stay_without_new_events_still_count(self):
+        """scripts/guardian_demo.py: two visitors shift on the porch (their tracks end and are linked back
+        to the same subjects, with no new zone entry) as a third arrives. Events alone would show the
+        first two as gone; the tracker's own sightings show three people together."""
+        yard_low = {"id": "yard_low", "type": "zone_entry", "zones": ["yard"], "classes": ["person"], "severity": "low"}
+        runtime = self.runtime([yard_low])
+        try:
+            start = at(0, 19)
+            runtime.brain.expected.append(ExpectedVisit("ev_two", start - 60_000, "owner", start - 60_000, start + 3 * 3_600_000, people=2))
+            driver = RuntimeDriver(runtime, start)
+            driver.run(6, {"cam_a": [person(0.20, 0.6), person(0.40, 0.6)]})
+            driver.run(6, {"cam_a": [person(0.15, 0.6), person(0.30, 0.6), person(0.45, 0.6)]}).run(200)
+            runtime.brain.flush(10)
+            [assessment] = runtime.brain.assessments()
+            self.assertEqual(assessment["subjects"]["people_seen_together"], 3)
+            self.assertTrue(assessment["more_than_declared"])
+            [question] = runtime.brain.questions("open")
+            self.assertIn("3 people were here together", question["text"])
+            self.assertIn("but you mentioned 2", question["text"])
+        finally:
+            runtime.close()
+
 
 class AuditF17Tests(unittest.TestCase):
     """F17: the brain worker stops even with a full queue, and a stopped worker stays silent."""

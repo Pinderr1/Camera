@@ -389,6 +389,13 @@ class SentinelRuntime:
         if self.brain is not None:
             self.brain.forget_member(member_id)
 
+    def subject_presence(self, site_ids: list[str]) -> dict[str, tuple[int, int]]:
+        """(first, last) sighting of each subject the correlator still holds, for the brain's
+        head count (events alone miss people who stay in a zone without a new event)."""
+        with self._lock:
+            sites = self.engine.correlator.site_tracks
+            return {site_id: (sites[site_id].first_seen_ms, sites[site_id].last_seen_ms) for site_id in site_ids if site_id in sites}
+
     def identity_overlays(self, camera_id: str) -> dict[str, str]:
         with self._lock:
             return self.identity.overlays(camera_id) if self.identity.settings.enabled else {}

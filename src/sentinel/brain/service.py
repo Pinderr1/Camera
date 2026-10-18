@@ -331,9 +331,16 @@ class BrainService:
             return None
         entry["key"] = key
         previous = self.memory.get_assessment(incident_id) or {}
+        # Who was in view and when, kept for the incident's life: the correlator forgets subjects
+        # later, and a reassessment must not forget that people were here together.
+        seen = entry.setdefault("presence", {})
+        live = self.runtime.subject_presence(sorted({event["site_track_id"] for event in events if event.get("site_track_id")}))
+        for site, (first, last) in live.items():
+            known = seen.get(site)
+            seen[site] = (min(first, known[0]), max(last, known[1])) if known else (first, last)
         assessment = assess(incident, events, zones=self.runtime.zones, routine=self.routine, expected=self.expected,
                             identities=self._identities(events), feedback=self.feedback, arm_mode=self.runtime.settings.get("arm_mode", ""),
-                            alert=alert)
+                            alert=alert, presence=seen)
         assessment |= {"opened_ms": incident["opened_ms"], "revision": previous.get("revision", 0) + 1,
                        "question_id": previous.get("question_id", ""), "owner_correction": previous.get("owner_correction"),
                        "inspection": entry.get("inspection")}
