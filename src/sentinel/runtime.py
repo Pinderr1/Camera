@@ -9,6 +9,7 @@ from pathlib import Path
 from typing import Any, Callable
 
 from .config import ARM_MODES, SENSITIVITIES, cameras, zone_index
+from .correlation import SiteIds
 from .engine import TemporalEventEngine
 from .explain import notification_reason
 from .guardian import GuardianMonitor
@@ -70,7 +71,10 @@ class SentinelRuntime:
         self.settings = self._load_settings()
         self.bus = EventBus()
         self.store = store if store is not None else EventStore(self.storage_dir / "sentinel.db")
-        self.engine = TemporalEventEngine(config, arm_mode=self.settings["arm_mode"], sensitivity=self.settings["sensitivity"])
+        # Site-track ids are never reused: one allocator for the runtime's lifetime, carried into every
+        # engine a config edit builds, namespaced by session so stored history and brain memory never collide.
+        self.site_ids = SiteIds(_session_namespace())
+        self.engine = TemporalEventEngine(config, arm_mode=self.settings["arm_mode"], sensitivity=self.settings["sensitivity"], site_ids=self.site_ids)
         self.incidents = IncidentManager(IncidentConfig.from_dict(config.get("incidents")))
         self.policy = AlertPolicy(AlertPolicyConfig.from_dict(config.get("alerts")))
         self.guardian = GuardianMonitor(config)
@@ -120,7 +124,7 @@ class SentinelRuntime:
         In-flight tracks restart, since zone geometry may have changed."""
         with self._lock:
             self.config = config
-            self.engine = TemporalEventEngine(config, arm_mode=self.settings["arm_mode"], sensitivity=self.settings["sensitivity"])
+            self.engine = TemporalEventEngine(config, arm_mode=self.settings["arm_mode"], sensitivity=self.settings["sensitivity"], site_ids=self.site_ids)
             self.incidents.config = IncidentConfig.from_dict(config.get("incidents"))
             self.policy.config = AlertPolicyConfig.from_dict(config.get("alerts"))
             self.guardian = GuardianMonitor(config, next_id=self.guardian.next_id)  # never reuse a guardian id
@@ -285,7 +289,7 @@ class SentinelRuntime:
             from .identity.service import IdentityService
 
             self.identity_service = IdentityService(settings, self.identity_gallery, self._lock, lambda: self.identity,
-                                                    self._identity_changes, self._identity_health)
+                                                    self._identity_changes, self._identity_health, on_removed=self._identity_removed_elsewhere)
         except Exception as error:  # numpy/OpenCV missing
             log.warning("household-member recognition not started: %s", error)
             self._identity_health("degraded", f"recognition not started ({str(error)[:160]}); everyone is shown as unverified")
@@ -357,6 +361,9 @@ class SentinelRuntime:
         """Consent withdrawn: delete the templates, forget live matches, scrub stored events."""
         removed = self.identity_gallery.remove_member(member_id)
         with self._lock:
+            # Same lock as the face worker's scoring and hand-off: nothing matches this member afterwards.
+            if self.identity_service is not None:
+                removed["cached_templates_dropped"] = self.identity_service.revoke(member_id)
             changes = self.identity.forget_member(member_id)
             if changes:
                 self._identity_changes(changes, int(time.time() * 1000))
@@ -366,6 +373,13 @@ class SentinelRuntime:
         self.store.audit(actor, "identity_member_removed", {"member_id": member_id, "templates_deleted": removed["templates_deleted"],
                                                              "events_scrubbed": removed["events_scrubbed"]})
         return removed
+
+    def _identity_removed_elsewhere(self, member_id: str) -> None:
+        """A member left the gallery file outside this process (the `sentinel.identity remove`
+        command, which scrubs stored events itself). Called by the face worker without the
+        runtime lock; the worker has already revoked the templates and live evidence."""
+        if self.brain is not None:
+            self.brain.forget_member(member_id)
 
     def identity_overlays(self, camera_id: str) -> dict[str, str]:
         with self._lock:
@@ -737,6 +751,20 @@ class SentinelRuntime:
             recorder.finish()
         self.dispatcher.stop()
         self.store.close()
+
+
+def _session_namespace() -> str:
+    """Base-36 milliseconds since the epoch at runtime start plus two random digits (two
+    runtimes in one millisecond, e.g. a Test Lab run beside the live one), e.g. "mgu3x0k1q7"."""
+    import secrets
+
+    digits = "0123456789abcdefghijklmnopqrstuvwxyz"
+    value = int(time.time() * 1000) * 1296 + secrets.randbelow(1296)
+    text = ""
+    while value:
+        value, rest = divmod(value, 36)
+        text = digits[rest] + text
+    return text
 
 
 def _initial_status(camera_id: str) -> dict[str, Any]:

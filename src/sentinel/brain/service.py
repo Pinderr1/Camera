@@ -64,6 +64,7 @@ class BrainService:
         self._queue: queue.Queue = queue.Queue(maxsize=settings.queue_size)
         self._ids = itertools.count(1)
         self._alerts: dict[str, dict[str, Any]] = {}
+        self._withdrawn: set[str] = set()  # household members whose consent was withdrawn
         self._unsubscribe = None
         self._thread: threading.Thread | None = None
         self._stopping = threading.Event()
@@ -251,10 +252,23 @@ class BrainService:
             subject = self.short.subjects.get(site, {})
             face = subject.get("identity") or next((e["details"]["identity"] for e in reversed(events)
                                                     if e.get("site_track_id") == site and "identity" in e.get("details", {})), None)
+            if face and face.get("member_id") and not self._enrolled(face["member_id"]):
+                face = {"status": "unverified", "member_id": "", "reason": "member_removed"}  # consent withdrawn: never identify them again
             if face is None and recognition_on:
                 face = {"status": "unverified", "reason": "not_checked"}
             result[site] = fuse_identity(face if recognition_on else None, presence, subject_first_ms=subject.get("first_ms"))
         return result
+
+    def _enrolled(self, member_id: str) -> bool:
+        """Only members still in the consented gallery count. The gallery file is the source of
+        truth, so a withdrawal holds after a restart even if an old event still names them."""
+        if member_id in self._withdrawn:
+            return False
+        try:
+            self.runtime.identity_gallery.get(member_id)
+        except Exception:  # removed, or the gallery cannot be read: identify nobody
+            return False
+        return True
 
     def _assess(self, incident_id: str, force: bool = False) -> dict[str, Any] | None:
         entry = self.short.incidents.get(incident_id)
@@ -615,13 +629,24 @@ class BrainService:
     def forget_member(self, member_id: str) -> dict[str, Any]:
         """Consent withdrawn (identity/): the member's phones stop counting as their evidence
         and their id is removed from stored assessments."""
+        self.flush(2)  # outside the lock: queued events naming the member are processed first, then scrubbed
         with self._lock:
+            self._withdrawn.add(member_id)
             devices = self.presence.forget_member(member_id)
             for device_id in devices:
                 self.memory.save_device(self.presence.devices[device_id])
+            removed = {"status": "unverified", "member_id": "", "display_name": "", "reason": "member_removed"}
             for subject in self.short.subjects.values():
                 if (subject.get("identity") or {}).get("member_id") == member_id:
-                    subject["identity"] = None
+                    subject["identity"] = dict(removed)
+            for observation in list(self.short.observations):
+                if (observation.details.get("identity") or {}).get("member_id") == member_id:
+                    observation.details["identity"] = dict(removed)
+            for entry in self.short.incidents.values():  # cached copies of events (the store scrubs its own)
+                for event in entry["events"]:
+                    if (event.get("details", {}).get("identity") or {}).get("member_id") == member_id:
+                        event["details"]["identity"] = dict(removed)
+                entry["key"] = None  # reassessed with the scrubbed evidence on the next update
             return {"devices_unlinked": len(devices), "assessments_scrubbed": self.memory.scrub_member(member_id)}
 
     def forget(self, layer: str, actor: str) -> dict[str, Any]:

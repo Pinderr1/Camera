@@ -83,8 +83,28 @@ def appearance_similarity(a: list[float] | None, b: list[float] | None) -> float
     return dot / norm if norm else None
 
 
+class SiteIds:
+    """Allocates site-track ids that are never reused within a session. The runtime owns
+    one for its lifetime and hands it to every engine it builds, so a config edit
+    (which replaces the engine and correlator) cannot restart the numbering and give an
+    unrelated person the id of a subject that open incidents, recognition or the brain
+    still hold. `namespace` (unique per process start) keeps ids from different
+    sessions apart in stored history and brain memory. Tests and offline tools use the
+    empty namespace: "st_1", "st_2", ..."""
+
+    def __init__(self, namespace: str = "") -> None:
+        self.namespace = namespace
+        self._next = 1
+
+    def next(self) -> str:
+        site_id = f"st_{self.namespace}_{self._next}" if self.namespace else f"st_{self._next}"
+        self._next += 1
+        return site_id
+
+
 class CrossCameraCorrelator:
-    def __init__(self, links: list[dict[str, Any]] | None = None, config: CorrelationConfig | None = None) -> None:
+    def __init__(self, links: list[dict[str, Any]] | None = None, config: CorrelationConfig | None = None,
+                 ids: SiteIds | None = None) -> None:
         self.config = config or CorrelationConfig()
         self.links: list[dict[str, Any]] = []
         for link in links or []:
@@ -101,11 +121,19 @@ class CrossCameraCorrelator:
                 )
         self.site_tracks: dict[str, SiteTrack] = {}
         self.track_to_site: dict[str, str] = {}
-        self._next_id = 1
+        self._track_started: dict[str, int] = {}  # camera track id -> first_seen_ms of the object it named
+        self.ids = ids or SiteIds()
         self.ambiguous_count = 0
 
     def assign(self, track: Track, timestamp_ms: int, zones_now: list[str]) -> SiteTrack:
         site_id = self.track_to_site.get(track.track_id)
+        if site_id is not None and self._track_started.get(track.track_id) != track.first_seen_ms:
+            # The same local id now names a different object (a tracker that restarted without
+            # ending its tracks): it must not inherit the earlier object's subject.
+            previous = self.site_tracks.get(site_id)
+            if previous is not None:
+                previous.active_members.discard(track.track_id)
+            site_id = None
         if site_id is None or site_id not in self.site_tracks:
             site = self._link_or_create(track, timestamp_ms, zones_now)
         else:
@@ -140,7 +168,9 @@ class CrossCameraCorrelator:
         for site in expired:
             del self.site_tracks[site.site_track_id]
             for member in site.members:
-                self.track_to_site.pop(member, None)
+                if self.track_to_site.get(member) == site.site_track_id:
+                    self.track_to_site.pop(member, None)
+                    self._track_started.pop(member, None)
         return expired
 
     def active(self) -> list[SiteTrack]:
@@ -174,17 +204,17 @@ class CrossCameraCorrelator:
                 site.arrived = True
         else:
             site = SiteTrack(
-                site_track_id=f"st_{self._next_id}",
+                site_track_id=self.ids.next(),
                 label=track.label,
                 first_seen_ms=timestamp_ms,
                 last_seen_ms=timestamp_ms,
                 last_camera=track.camera_id,
                 ambiguous_with=ambiguous_with,
             )
-            self._next_id += 1
             self.site_tracks[site.site_track_id] = site
         site.members.append(track.track_id)
         self.track_to_site[track.track_id] = site.site_track_id
+        self._track_started[track.track_id] = track.first_seen_ms
         return site
 
     def _candidates(self, track: Track, timestamp_ms: int, zones_now: list[str]) -> list[tuple[float, SiteTrack, str]]:

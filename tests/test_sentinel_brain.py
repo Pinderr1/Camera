@@ -33,6 +33,7 @@ from sentinel.brain.settings import BrainSettings, validate_brain
 from sentinel.config import validate_config
 from sentinel.identity.gallery import CONSENT_STATEMENT_VERSION
 from sentinel.notify import CallbackNotifier
+from sentinel.models import SecurityEvent
 from sentinel.runtime import SentinelRuntime
 from sentinel.store import EventStore
 from sentinel.tracker import IoUTracker, TrackerConfig
@@ -404,8 +405,8 @@ class EndToEndTests(unittest.TestCase):
     def tearDown(self):
         self.folder.cleanup()
 
-    def runtime(self, rules, brain=None):
-        config = make_config(rules=rules, brain={"enabled": True} if brain is None else brain)
+    def runtime(self, rules, brain=None, **overrides):
+        config = make_config(rules=rules, brain={"enabled": True} if brain is None else brain, **overrides)
         runtime = SentinelRuntime(config, storage_dir=self.folder.name, notifiers=[CallbackNotifier("capture", self.notifications.append)])
         runtime.update_settings({"arm_mode": "away"}, "test")
         runtime.bus.subscribe(lambda topic, payload: self.topics.append((topic, payload)))
@@ -566,6 +567,139 @@ class EndToEndTests(unittest.TestCase):
         self.assertEqual(datetime.fromtimestamp(question["deliver_after_ms"] / 1000).hour, 7)
         urgent = new_question("q_j", dict(night, classification="urgent_review"), {"yard": "Yard"}, prefs)
         self.assertEqual(urgent["deliver_after_ms"], at(0, 23))
+
+
+class AuditFixIntegrationTests(unittest.TestCase):
+    """Audit findings F02, F03, F04 and F12 through tracking -> rules -> incidents -> alerts -> brain -> memory."""
+
+    setUp, tearDown, runtime, walk_into = EndToEndTests.setUp, EndToEndTests.tearDown, EndToEndTests.runtime, EndToEndTests.walk_into
+
+    def test_f02_outage_never_revives_a_stale_track(self):
+        runtime = self.runtime([YARD_MEDIUM])
+        try:
+            driver = RuntimeDriver(runtime, at(0, 19))
+            driver.run(4, {"cam_a": [person(0.25, 0.6)]})
+            for _ in range(60):  # an hour without frames; housekeeping keeps running
+                driver.now += 60_000
+                runtime.housekeeping(driver.now)
+            driver.run(4, {"cam_a": [person(0.25, 0.6)]}).run(200)  # same place after the outage
+            runtime.brain.flush(10)
+            entries = sorted((e for e in runtime.store.list_events(limit=500) if e["event_type"] == "zone_entry"), key=lambda e: e["timestamp_ms"])
+            self.assertEqual(len(entries), 2, "the person seen after the outage is a new subject with its own entry")
+            self.assertNotEqual(entries[0]["site_track_id"], entries[1]["site_track_id"])
+            self.assertNotEqual(entries[0]["track_ids"], entries[1]["track_ids"])
+            self.assertNotEqual(entries[0]["incident_id"], entries[1]["incident_id"])
+            visits = runtime.store.list_visits()
+            self.assertEqual(len(visits), 2)
+            self.assertTrue(all(visit["dwell_s"] < 60 for visit in visits), "the outage is never counted as a stay (routine memory)")
+            first, second = sorted(runtime.brain.assessments(), key=lambda a: a["assessed_ms"])
+            self.assertFalse(set(first["subjects"]["site_track_ids"]) & set(second["subjects"]["site_track_ids"]))
+            self.assertLess(first["assessed_ms"], at(0, 19, 1), "nothing after the outage was added to the earlier incident")
+        finally:
+            runtime.close()
+
+    def test_f03_information_never_raises_the_severity_the_brain_sees(self):
+        runtime = self.runtime([])
+        start = at(0, 19)
+
+        def make(n, kind, severity):
+            return SecurityEvent(f"evt_f03_{n}", kind, severity, "cam_a", start + n, start + n, 0.9, f"Person {kind} {n}", label="person",
+                                 zone_id="yard", site_track_id="st_x")
+
+        try:
+            runtime._handle_events([make(1, "zone_entry", "medium"), make(2, "dwell", "medium")], start + 2)
+            runtime._handle_events([make(3, "identity", "info")], start + 3)
+            runtime.brain.flush(5)
+            [incident] = runtime.incidents.open.values()
+            self.assertEqual(incident.severity, "medium")
+            self.assertEqual(runtime.brain.memory.get_assessment(incident.incident_id)["classification"], "needs_attention")
+            self.assertEqual([n.severity for n in self.notifications], ["medium"])
+            runtime._handle_events([make(4, "zone_entry", "high")], start + 4)  # genuine escalation
+            runtime.brain.flush(5)
+            self.assertEqual(incident.severity, "high")
+            self.assertEqual(runtime.brain.memory.get_assessment(incident.incident_id)["classification"], "urgent_review")
+            self.assertEqual([n.severity for n in self.notifications], ["medium", "high"])
+        finally:
+            runtime.close()
+
+    def test_f04_config_edit_never_merges_unrelated_people(self):
+        porch = {"id": "porch_entry", "type": "zone_entry", "zones": ["porch"], "classes": ["person"], "severity": "medium"}
+        runtime = self.runtime([YARD_MEDIUM, porch], topology={"links": []})
+        try:
+            driver = RuntimeDriver(runtime, at(0, 19))
+            driver.run(3, {"cam_a": [person(0.25, 0.6)]}).run(5)  # gone; the incident stays open
+            runtime.reconfigure(runtime.config)  # a config edit replaces the engine
+            driver.run(3, {"cam_b": [person(0.5, 0.6)]})  # someone else, on an unlinked camera
+            runtime.brain.flush(10)
+            incidents = list(runtime.incidents.open.values())
+            self.assertEqual(len(incidents), 2, [(i.site_track_ids, i.cameras) for i in incidents])
+            self.assertFalse(set(incidents[0].site_track_ids) & set(incidents[1].site_track_ids))
+            self.assertEqual(sorted(len(i.cameras) for i in incidents), [1, 1])
+            for site_id in incidents[0].site_track_ids + incidents[1].site_track_ids:
+                self.assertTrue(site_id.startswith(f"st_{runtime.site_ids.namespace}_"))
+            subjects = [set(a["subjects"]["site_track_ids"]) for a in runtime.brain.assessments()]
+            self.assertEqual(len(subjects), 2)
+            self.assertFalse(subjects[0] & subjects[1], "the brain never sees one subject in both")
+        finally:
+            runtime.close()
+
+    def test_f04_subject_ids_from_an_earlier_session_never_match(self):
+        runtime = self.runtime([YARD_MEDIUM])
+        try:
+            self.walk_into(runtime, at(0, 19), x=0.25)
+            [earlier] = runtime.brain.assessments()
+            old_site = earlier["subjects"]["site_track_ids"][0]
+            visit = ExpectedVisit("ev_old", 1, "owner", at(0, 0), at(0, 23), subject_ids=[old_site], zone_ids=["yard"])
+            runtime.brain.expected.append(visit)
+            runtime.brain.memory.save_expected(visit.as_dict())
+        finally:
+            runtime.close()
+        runtime = self.runtime([YARD_MEDIUM])  # restart on the same storage
+        try:
+            self.walk_into(runtime, at(0, 20), x=0.25)
+            [later] = [a for a in runtime.brain.assessments() if a["incident_id"] != earlier["incident_id"]]
+            self.assertNotIn(old_site, later["subjects"]["site_track_ids"])
+            self.assertEqual(later["classification"], "needs_attention", "a visit scoped to an earlier subject never covers a new one")
+        finally:
+            runtime.close()
+
+    def test_f12_withdrawal_reaches_assessments_and_survives_restart(self):
+        identity = {"enabled": True, "zones": ["yard"], "detector_model": "missing.onnx"}  # no model needed: statuses come from events
+        runtime = self.runtime([YARD_MEDIUM], identity=identity)
+        start = at(0, 19)
+        consent = {"agreed": True, "given_by": "Alex", "relationship": "self", "method": "in_person", "statement_version": CONSENT_STATEMENT_VERSION}
+        try:
+            member = runtime.identity_gallery.add_member("Alex", consent, "owner", 1)
+            known = {"status": "known", "member_id": member["member_id"], "display_name": "Alex", "reason": "consistent_matches"}
+
+            def entry(n, details):
+                return SecurityEvent(f"evt_f12_{n}", "zone_entry", "medium", "cam_a", start + n, start + n, 0.9, "Person entered Yard",
+                                     label="person", zone_id="yard", site_track_id="st_w", details=details)
+
+            runtime._handle_events([entry(1, {"identity": dict(known)})], start + 1)
+            runtime.brain.flush(5)
+            [incident] = runtime.incidents.open.values()
+            self.assertEqual(runtime.brain.memory.get_assessment(incident.incident_id)["identities"]["st_w"]["status"], "household_member")
+            removed = runtime.identity_member_removed(member["member_id"], "owner")
+            self.assertEqual(removed["brain"]["assessments_scrubbed"], 1)
+            runtime._handle_events([entry(2, {})], start + 2)  # the incident is reassessed from its cached events
+            runtime.brain.flush(5)
+            assessment = runtime.brain.memory.get_assessment(incident.incident_id)
+            self.assertEqual(assessment["identities"]["st_w"]["status"], "unverified")
+            self.assertNotIn(member["member_id"], json.dumps(assessment))
+            self.assertNotIn(member["member_id"], json.dumps(runtime.store.list_brain_records("assessment")))
+        finally:
+            runtime.close()
+        runtime = self.runtime([YARD_MEDIUM], identity=identity)  # restart: an event that still names the member counts for nothing
+        try:
+            stale = SecurityEvent("evt_f12_9", "zone_entry", "medium", "cam_a", start + 9, start + 9, 0.9, "Person entered Yard", label="person",
+                                  zone_id="yard", site_track_id="st_v", details={"identity": dict(known)})
+            runtime._handle_events([stale], start + 9)
+            runtime.brain.flush(5)
+            [incident] = runtime.incidents.open.values()
+            self.assertEqual(runtime.brain.memory.get_assessment(incident.incident_id)["identities"]["st_v"]["status"], "unverified")
+        finally:
+            runtime.close()
 
 
 class MemoryEncryptionTests(unittest.TestCase):

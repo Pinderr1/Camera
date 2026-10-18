@@ -44,6 +44,15 @@ V1 software is frozen at the drone-reliability and accessories/FLAME commits of 
   - planner geometry against a real site;
   - any physical aircraft, aerial footage or accessory.
 
+## Audit fixes F02, F03, F04, F12 (2026-10-17, critical bugs; `docs/audit-2026-10-17.md`)
+
+Each was reproduced on `main` before fixing and has regression tests (tracker, incidents, correlation, identity, and end to end through the brain in `tests/test_sentinel_brain.py`).
+- **F02, stale tracks after outages:** the tracker retires expired tracks before matching (and on a backwards clock), so a detection after an outage starts a new track and the old one ends at its last sighting. **Bench re-measurement pending:** behaviour changes only when the tracker is not updated for longer than `max_missed_ms`, so continuous footage should be unaffected, but the owner asked for no benchmark runs this time. Re-run `sentinel.bench` on MOT16-09/02 against the 2026-10-17 tracking run before the next tracking change.
+- **F03, severity inflation:** severity is computed from concerning events only (low or above; not activity, identity or scene), with corroboration applied once. Fewer incidents reach high from info events; genuine escalation is unchanged.
+- **F04, subject-id reuse:** site-track ids come from one runtime-owned, session-namespaced allocator kept across config edits; a reused camera-track id naming another object starts a new subject (correlator, engine, recognition monitor).
+- **F12, consent withdrawal:** the face worker revokes cached templates synchronously under the lock that also covers scoring and result hand-off, re-reads the gallery before scoring, propagates removals made by the CLI, and a stopped worker hands on nothing. The brain scrubs cached events and assessments and rejects statuses of members no longer enrolled, also after a restart.
+- **Not covered:** Wilderness Guardian keys its tracks by camera-track id. Reuse cannot happen through the camera worker (run-numbered ids), so it was left unchanged.
+
 ## Sentinel Brain: core intelligence foundation (2026-10-17, owner's request)
 
 An exception to the freeze that the owner asked for. It is off by default (`brain.enabled`) and advisory: alerts, rules and live behaviour are unchanged, and with the brain on the alert decisions are identical (tested). Details: [docs/brain.md](docs/brain.md).

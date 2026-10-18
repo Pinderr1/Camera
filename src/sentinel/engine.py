@@ -8,7 +8,7 @@ from typing import Any, Callable
 from senior_safety.pose_events import point_in_polygon
 
 from .config import sensitivity_adjustments, zone_index
-from .correlation import CorrelationConfig, CrossCameraCorrelator, SiteTrack, ZonePresence
+from .correlation import CorrelationConfig, CrossCameraCorrelator, SiteIds, SiteTrack, ZonePresence
 from .models import SecurityEvent, Track
 
 DEFAULT_RULE_CLASSES = ["person"]
@@ -103,7 +103,7 @@ class TemporalEventEngine:
     Event language describes observed behaviour only. It never asserts intent
     or identity."""
 
-    def __init__(self, config: dict[str, Any], *, arm_mode: str = "home", sensitivity: str = "normal") -> None:
+    def __init__(self, config: dict[str, Any], *, arm_mode: str = "home", sensitivity: str = "normal", site_ids: SiteIds | None = None) -> None:
         self.config = config
         self.zones = ZoneMap(config)
         self.rules: list[dict[str, Any]] = list(config.get("rules", []))
@@ -111,6 +111,7 @@ class TemporalEventEngine:
         self.correlator = CrossCameraCorrelator(
             config.get("topology", {}).get("links", []),
             CorrelationConfig.from_dict(config.get("correlation")),
+            site_ids,
         )
         self.arm_mode = arm_mode
         self.dwell_multiplier = 1.0
@@ -141,7 +142,7 @@ class TemporalEventEngine:
             if track.max_displacement >= self.engine_config.arrival_radius:
                 site.arrived = True
             state = self._camera_tracks.get(track.track_id)
-            if state is None:
+            if state is None or state.site_track_id != site.site_track_id:  # new, or a reused id naming another object
                 state = _CameraTrackState(site_track_id=site.site_track_id)
                 self._camera_tracks[track.track_id] = state
             entered, exited = self._update_membership(state, zones_now, timestamp_ms)

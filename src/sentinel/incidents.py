@@ -15,6 +15,15 @@ from .models import (
 
 PRIORITY = {"info": 2, "low": 3, "medium": 4, "high": 5}
 DISCLAIMER = "Sentinel reports observed activity, not intent. Review the clip before acting."
+# Events that give context (an object seen, a recognition status, the scene) rather than
+# describe behaviour: they join incidents but never set or raise an incident's severity.
+CONTEXT_EVENT_TYPES = frozenset({"activity", "identity", "scene_condition"})
+
+
+def is_concerning(event: SecurityEvent) -> bool:
+    """Behaviour at low severity or above. Info events (ordinary activity, recognition
+    statuses, rule events held back by a cooldown or a category switch) never count."""
+    return event.event_type not in CONTEXT_EVENT_TYPES and severity_at_least(event.severity, "low")
 
 
 @dataclass
@@ -38,6 +47,7 @@ class IncidentManager:
         self.config = config or IncidentConfig()
         self.open: dict[str, Incident] = {}
         self._seq = 0
+        self._behaviours: dict[str, set[str]] = {}  # open incident -> distinct concerning behaviours
 
     def add_event(self, event: SecurityEvent) -> tuple[Incident | None, bool]:
         """Returns (incident or None, whether the incident is new). Info-only
@@ -71,10 +81,14 @@ class IncidentManager:
             for value in values:
                 if value and value not in collection:
                     collection.append(value)
-        if event.event_type != "activity" and SEVERITY_RANK[event.severity] >= SEVERITY_RANK[incident.peak_event_severity]:
-            incident.peak_event_severity = event.severity
-            incident.title = event.summary
-        incident.severity = self._severity(incident, event)
+        if is_concerning(event):
+            # One animal's level steps (approaching -> elevated -> urgent) are one behaviour, not corroboration.
+            behaviour = "wildlife" if event.event_type.startswith("wildlife_") else event.event_type
+            self._behaviours.setdefault(incident.incident_id, set()).add(behaviour)
+            if SEVERITY_RANK[event.severity] >= SEVERITY_RANK[incident.peak_event_severity]:
+                incident.peak_event_severity = event.severity
+                incident.title = event.summary
+        incident.severity = self._severity(incident)
         event.incident_id = incident.incident_id
         return incident, is_new
 
@@ -91,6 +105,7 @@ class IncidentManager:
                 incident.status = "closed"
                 incident.closed_ms = now_ms
                 closed.append(self.open.pop(incident_id))
+                self._behaviours.pop(incident_id, None)
         return closed
 
     def _match(self, event: SecurityEvent) -> Incident | None:
@@ -117,11 +132,12 @@ class IncidentManager:
                 return incident
         return None
 
-    def _severity(self, incident: Incident, event: SecurityEvent) -> str:
-        severity = max_severity(incident.severity, event.severity)
-        # One animal's level steps (approaching -> elevated -> urgent) are one behaviour, not corroboration.
-        behaviours = {"wildlife" if kind.startswith("wildlife_") else kind for kind in incident.event_types if kind != "activity"}
-        if len(behaviours) >= self.config.corroboration_behaviors and severity != SEVERITIES[-1]:
+    def _severity(self, incident: Incident) -> str:
+        """Computed from the evidence each time, never from the previous result: the highest
+        concerning event severity, one level higher once enough distinct concerning
+        behaviours corroborate it. Repeated updates therefore cannot ratchet it up."""
+        severity = max_severity(incident.peak_event_severity, "low")
+        if len(self._behaviours.get(incident.incident_id, ())) >= self.config.corroboration_behaviors and severity != SEVERITIES[-1]:
             severity = SEVERITIES[SEVERITY_RANK[severity] + 1]
         return severity
 

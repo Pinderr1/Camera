@@ -101,6 +101,46 @@ class TrackerTests(unittest.TestCase):
         self.assertGreater(track.max_displacement, 0.15)
 
 
+class OutageTests(unittest.TestCase):
+    """Audit F02: a camera outage (no frames, so no tracker updates) must not revive a track."""
+
+    def test_detection_after_long_outage_starts_a_new_track(self):
+        tracker = IoUTracker("cam", TrackerConfig(min_hits=1, max_missed_ms=2500))
+        before, _ = tracker.update([det(0.4, 0.4)], 0)
+        after, ended = tracker.update([det(0.4, 0.4)], 3_600_000)  # same place, one hour later
+        self.assertEqual([t.track_id for t in ended], [before[0].track_id], "the old track is reported as ended")
+        self.assertNotEqual(after[0].track_id, before[0].track_id)
+        self.assertEqual(after[0].first_seen_ms, 3_600_000)
+        self.assertEqual(ended[0].last_seen_ms, 0, "its last sighting stays the real one (no outage time)")
+
+    def test_gap_just_over_the_timeout_also_ends_the_track(self):
+        tracker = IoUTracker("cam", TrackerConfig(min_hits=1, max_missed_ms=2500))
+        before, _ = tracker.update([det(0.4, 0.4)], 0)
+        after, ended = tracker.update([det(0.4, 0.4)], 2600)
+        self.assertEqual(len(ended), 1)
+        self.assertNotEqual(after[0].track_id, before[0].track_id)
+
+    def test_short_gap_within_timeout_keeps_the_track(self):
+        tracker = IoUTracker("cam", TrackerConfig(min_hits=1, max_missed_ms=2500))
+        before, _ = tracker.update([det(0.4, 0.4)], 0)
+        after, ended = tracker.update([det(0.4, 0.4)], 2000)
+        self.assertEqual(ended, [])
+        self.assertEqual(after[0].track_id, before[0].track_id)
+
+    def test_clock_going_backwards_is_a_discontinuity(self):
+        tracker = IoUTracker("cam", TrackerConfig(min_hits=1))
+        before, _ = tracker.update([det(0.4, 0.4)], 10_000)
+        after, ended = tracker.update([det(0.4, 0.4)], 5_000)  # recorder clock reset
+        self.assertEqual([t.track_id for t in ended], [before[0].track_id])
+        self.assertNotEqual(after[0].track_id, before[0].track_id)
+
+    def test_unconfirmed_stale_tracks_end_silently(self):
+        tracker = IoUTracker("cam", TrackerConfig(min_hits=3))
+        tracker.update([det(0.4, 0.4)], 0)
+        _, ended = tracker.update([det(0.4, 0.4)], 3_600_000)
+        self.assertEqual(ended, [])
+
+
 class NmsTests(unittest.TestCase):
     def test_duplicates_from_tiles_are_merged_but_people_in_a_group_box_survive(self):
         group = det(0.10, 0.2, w=0.20, h=0.5, confidence=0.9)  # one box around two people

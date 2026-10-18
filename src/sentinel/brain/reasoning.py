@@ -22,6 +22,7 @@ from __future__ import annotations
 from datetime import datetime
 from typing import Any
 
+from ..incidents import CONTEXT_EVENT_TYPES
 from ..models import SEVERITY_RANK
 from .contracts import CLASSIFICATIONS, LEVELS, RECOMMENDED_ACTIONS
 from .expectations import ExpectedVisit
@@ -29,7 +30,7 @@ from .routine import RoutineMemory
 
 ACTIVITY_CATEGORIES = ("person", "vehicle", "bicycle")
 NIGHT_HOURS = (22, 6)  # local; used for context wording only
-NON_BEHAVIOUR = {"activity", "identity", "scene_condition"}
+NON_BEHAVIOUR = CONTEXT_EVENT_TYPES  # the same events never set incident severity (incidents.py)
 
 
 def _clock(ms: int) -> str:

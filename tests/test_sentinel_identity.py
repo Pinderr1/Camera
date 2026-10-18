@@ -502,6 +502,111 @@ class RuntimeIdentityTests(unittest.TestCase):
                 runtime.close()
 
 
+class WithdrawalRaceTests(unittest.TestCase):
+    """Audit F12: after consent withdrawal no face check, cached or in flight, can match the member."""
+
+    class Monitor:
+        def __init__(self):
+            self.names, self.members_ready, self.results, self.forgotten = {}, False, [], []
+
+        def result(self, track_id, observation):
+            self.results.append((track_id, observation.outcome, observation.member_id))
+            return []
+
+        def skipped(self, track_id):
+            pass
+
+        def forget_member(self, member_id):
+            self.forgotten.append(member_id)
+            return []
+
+    def setUp(self):
+        import threading
+
+        import numpy as np
+
+        self.np, self.threading = np, threading
+        self.folder = tempfile.TemporaryDirectory()
+        self.gallery = plain_gallery(self.folder.name)
+        self.a = self.gallery.add_member("Alex", CONSENT, "owner", 1)
+        self.b = self.gallery.add_member("Blair", CONSENT, "owner", 1)
+        for member, seed in ((self.a, 1), (self.b, 2)):
+            self.gallery.add_templates(member["member_id"], [direction(seed)] * 3, SETTINGS, 2)
+        self.monitor = self.Monitor()
+        self.lock = threading.RLock()
+        self.started, self.release = threading.Event(), threading.Event()
+        self.faces: list = []
+        self.removed: list[str] = []
+        test = self
+
+        class Analyzer:
+            def person_face(self, crop, settings):
+                test.started.set()
+                test.release.wait(5)  # inference in progress
+                return "face", np.asarray(test.faces.pop(0), dtype=np.float32), 120
+
+        from sentinel.identity.service import IdentityService
+
+        self.service = IdentityService(SETTINGS, self.gallery, self.lock, lambda: self.monitor, lambda changes, ms: None,
+                                       lambda state, detail: None, analyzer_factory=Analyzer, on_removed=self.removed.append)
+        deadline = time.time() + 5
+        while self.service.status()["members_ready"] != 2 and time.time() < deadline:
+            time.sleep(0.01)
+
+    def tearDown(self):
+        self.release.set()
+        self.service.stop()
+        self.folder.cleanup()
+
+    def check(self, seed, during=None):
+        from sentinel.identity.service import FaceJob
+
+        self.started.clear()
+        self.release.clear()
+        before = len(self.monitor.results)
+        self.faces.append(direction(seed))
+        self.service._submit(FaceJob("cam_a", f"t{seed}", object(), 5))
+        self.assertTrue(self.started.wait(5))
+        if during:
+            during()
+        self.release.set()
+        deadline = time.time() + 5
+        while len(self.monitor.results) == before and time.time() < deadline:
+            time.sleep(0.01)
+        return self.monitor.results[-1] if len(self.monitor.results) > before else None
+
+    def withdraw_through_runtime_path(self):
+        self.gallery.remove_member(self.a["member_id"])
+        with self.lock:
+            self.assertEqual(self.service.revoke(self.a["member_id"]), 3)
+
+    def test_in_flight_check_cannot_match_after_withdrawal(self):
+        self.assertEqual(self.check(1)[1:], ("match", self.a["member_id"]), "recognized before withdrawal")
+        result = self.check(1, during=self.withdraw_through_runtime_path)
+        self.assertEqual(result[1:], ("no_match", ""), "the check that was running when consent was withdrawn")
+        self.assertEqual(self.check(1)[1:], ("no_match", ""), "and every later one")
+        self.assertEqual(self.check(2)[1:], ("match", self.b["member_id"]), "an unrelated member is still recognized")
+        self.assertNotIn(self.a["member_id"], self.service._cache[0])
+
+    def test_removal_by_another_process_is_seen_before_scoring(self):
+        result = self.check(1, during=lambda: self.gallery.remove_member(self.a["member_id"]))  # what the CLI does
+        self.assertEqual(result[1:], ("no_match", ""))
+        self.assertIn(self.a["member_id"], self.monitor.forgotten, "live evidence is forgotten too")
+        self.assertEqual(self.removed, [self.a["member_id"]], "the runtime is told (brain memory)")
+
+    def test_stopped_worker_hands_on_nothing(self):
+        def stop():
+            self.service.stop(wait=False)
+
+        self.assertIsNone(self.check(1, during=stop))
+
+    def test_withdrawal_survives_restart(self):
+        self.withdraw_through_runtime_path()
+        reloaded = plain_gallery(self.folder.name)  # a new process reads the file
+        self.assertEqual([m["member_id"] for m in reloaded.members()], [self.b["member_id"]])
+        self.assertNotIn(self.a["member_id"], reloaded.templates(SETTINGS))
+
+
 class ApiTests(unittest.TestCase):
     def test_enrollment_flow_and_no_biometrics_in_responses(self):
         import base64

@@ -67,9 +67,22 @@ class IoUTracker:
         self.tracks: dict[str, Track] = {}
         self._next_id = 1
         self._prefix = f"{camera_id}:" if run <= 1 else f"{camera_id}:r{run}-"
+        self._last_ms: int | None = None
 
     def update(self, detections: Iterable[Detection], timestamp_ms: int) -> tuple[list[Track], list[Track]]:
         """Returns (confirmed active tracks, tracks that ended this update)."""
+        # Retire tracks unseen for longer than max_missed_ms *before* matching: after a camera
+        # outage (no frames, so no updates) a new detection at the same place must start a new
+        # track, not revive one last seen before the gap. A timestamp that goes backwards
+        # (recorder clock reset) is a discontinuity too: nothing before it continues.
+        ended: list[Track] = []
+        clock_reset = self._last_ms is not None and timestamp_ms < self._last_ms
+        for track_id, track in list(self.tracks.items()):
+            if clock_reset or timestamp_ms - track.last_seen_ms > self.config.max_missed_ms:
+                del self.tracks[track_id]
+                if track.confirmed:
+                    ended.append(track)
+        self._last_ms = timestamp_ms
         detections = [
             Detection(canonical_class(det.label), det.confidence, det.bbox, det.kind or det.label) for det in detections
         ]
@@ -86,7 +99,6 @@ class IoUTracker:
             if index not in matched_high:
                 self._spawn(det, timestamp_ms)
 
-        ended: list[Track] = []
         for track_id in list(self.tracks):
             track = self.tracks[track_id]
             if track_id in matched_tracks or track.last_seen_ms == timestamp_ms:
@@ -141,6 +153,7 @@ class IoUTracker:
     def flush(self) -> list[Track]:
         ended = [track for track in self.tracks.values() if track.confirmed]
         self.tracks.clear()
+        self._last_ms = None
         return ended
 
     def _predict(self, track: Track, timestamp_ms: int) -> BBox:

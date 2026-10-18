@@ -41,21 +41,24 @@ class FaceJob:
 class IdentityService:
     def __init__(self, settings: IdentitySettings, gallery: FaceGallery, lock: Any, get_monitor: Callable[[], Any],
                  on_changes: Callable[[list[dict[str, Any]], int], None], set_health: Callable[[str, str], None],
-                 analyzer_factory: Callable[[], Any] | None = None) -> None:
+                 analyzer_factory: Callable[[], Any] | None = None, on_removed: Callable[[str], None] | None = None) -> None:
         self.settings = settings
         self.gallery = gallery
         self.lock = lock
         self.get_monitor = get_monitor
         self.on_changes = on_changes
         self.set_health = set_health
+        self.on_removed = on_removed  # a member disappeared from the gallery file (e.g. removed with the CLI)
+        self._known_ids: set[str] | None = None
         self.analyzer_factory = analyzer_factory or (lambda: FaceAnalyzer(settings.detector_model, settings.recognizer_model,
                                                                            cpu_threads=settings.cpu_threads))
         self.queue: queue.Queue[FaceJob | None] = queue.Queue(maxsize=max(1, settings.queue_size))
         self.state, self.error = "starting", ""
         self.checked = self.dropped = self.failures = 0
         self.members = 0
-        self._matrix: Any = None
-        self._owners: list[str] = []
+        # (owners, matrix): replaced as a whole, under `lock`, so a reader never sees a half-updated cache.
+        self._cache: tuple[list[str], Any] = ([], None)
+        self._revoked: set[str] = set()  # members withdrawn while this worker runs: never matched again
         self._gallery_version = -1
         self._ms: list[float] = []
         self._thread = threading.Thread(target=self._run, name="identity-faces", daemon=True)
@@ -95,6 +98,20 @@ class IdentityService:
                 "dropped": self.dropped, "failures": self.failures,
                 "mean_ms": round(sum(recent) / len(recent), 1) if recent else None}
 
+    def revoke(self, member_id: str) -> int:
+        """Consent withdrawn: drop the member's templates from the worker's cache now, not at the
+        next gallery poll. Called under `lock`, which also covers scoring and the hand-off of every
+        result, so a face check already running cannot match the member afterwards. Returns the
+        number of cached templates dropped."""
+        self._revoked.add(member_id)
+        owners, matrix = self._cache
+        keep = [index for index, owner in enumerate(owners) if owner != member_id]
+        dropped = len(owners) - len(keep)
+        if dropped:
+            self._cache = ([owners[index] for index in keep], matrix[keep] if keep else None)
+            self.members = len(set(self._cache[0]))
+        return dropped
+
     def stop(self, wait: bool = True) -> None:
         self.state = "stopped" if self.state != "failed" else self.state
         while True:
@@ -119,18 +136,34 @@ class IdentityService:
             return
         self._gallery_version = version
         templates = self.gallery.templates(self.settings)
-        owners, rows = [], []
-        for member_id, member_templates in templates.items():
-            for template in member_templates:
-                owners.append(member_id)
-                rows.append(template)
-        self._owners = owners
-        self._matrix = np.asarray(rows, dtype=np.float32) if rows else None
-        self.members = len(templates)
-        with self.lock:
+        current = {member["member_id"] for member in self.gallery.members()}
+        gone = (self._known_ids - current) if self._known_ids is not None else set()
+        self._known_ids = current
+        with self.lock:  # a withdrawal between reading the gallery and installing it must still win
+            changes = []
+            for member_id in gone:  # removed outside this process: same effect as a withdrawal through the API
+                self._revoked.add(member_id)
+                changes += self.get_monitor().forget_member(member_id)
+            if changes:
+                self.on_changes(changes, int(time.time() * 1000))
+            owners, rows = [], []
+            for member_id, member_templates in templates.items():
+                if member_id in self._revoked:
+                    continue
+                for template in member_templates:
+                    owners.append(member_id)
+                    rows.append(template)
+            self._cache = (owners, np.asarray(rows, dtype=np.float32) if rows else None)
+            self.members = len(set(owners))
             monitor = self.get_monitor()
             monitor.names = self.gallery.names()
             monitor.members_ready = self.state == "ready" and self.members > 0
+        for member_id in gone:
+            if self.on_removed is not None:
+                try:
+                    self.on_removed(member_id)
+                except Exception as error:
+                    log.warning("withdrawal of %s not passed on: %s", member_id, error)
         if self.gallery.error:
             self.set_health("degraded", self.gallery.error)
         elif self.members == 0:
@@ -139,12 +172,13 @@ class IdentityService:
             self.set_health("ok", f"recognizing {self.members} enrolled household member(s) in the recognition zones")
 
     def _scores(self, template: Any) -> dict[str, float]:
-        if self._matrix is None:
+        owners, matrix = self._cache
+        if matrix is None:
             return {}
-        similarities = self._matrix @ template
+        similarities = matrix @ template
         scores: dict[str, float] = {}
-        for owner, value in zip(self._owners, similarities.tolist()):
-            if value > scores.get(owner, -2.0):
+        for owner, value in zip(owners, similarities.tolist()):
+            if owner not in self._revoked and value > scores.get(owner, -2.0):
                 scores[owner] = value
         return scores
 
@@ -179,12 +213,8 @@ class IdentityService:
                 continue
             started = time.perf_counter()
             try:
-                outcome, template, size = analyzer.person_face(job.crop, self.settings)
-                if template is not None:
-                    observation = judge_scores(self._scores(template), self.settings, size, job.frame_ms)
-                    del template  # never kept: only the verdict leaves the worker
-                else:
-                    observation = FaceObservation(outcome, face_px=size, ms=job.frame_ms)
+                outcome, template, size = analyzer.person_face(job.crop, self.settings)  # the slow part, outside the lock
+                self._load_gallery()  # a file stat: a member removed meanwhile (even by another process) is never matched
             except Exception as error:
                 self.failures += 1
                 self.error = str(error)[:300]
@@ -195,7 +225,16 @@ class IdentityService:
             self.checked += 1
             self._ms.append((time.perf_counter() - started) * 1000)
             del self._ms[:-200]
+            # Scoring and the hand-off happen under the same lock as revoke(): a result is judged
+            # only against members still enrolled at that moment, and a stopped worker hands nothing on.
             with self.lock:
+                if self.state == "stopped":
+                    return
+                if template is not None:
+                    observation = judge_scores(self._scores(template), self.settings, size, job.frame_ms)
+                else:
+                    observation = FaceObservation(outcome, face_px=size, ms=job.frame_ms)
+                del template  # never kept: only the verdict leaves the worker
                 changes = self.get_monitor().result(job.track_id, observation)
                 if changes:
                     self.on_changes(changes, job.frame_ms)

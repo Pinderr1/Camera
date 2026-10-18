@@ -60,10 +60,12 @@ class IdentityMonitor:
             if canonical_class(track.label) != "person" or not track.confirmed:
                 continue
             state = self.tracks.get(track.track_id)
-            if state is None:
+            site_id = track_to_site.get(track.track_id, "")
+            # A track that ended, or a reused id that now names another subject, never carries face evidence over.
+            if state is None or state.ended or (site_id and state.site_id and site_id != state.site_id):
                 state = self.tracks[track.track_id] = _TrackState(track.track_id, camera_id)
             state.bbox, state.last_ms = track.bbox, now_ms
-            state.site_id = track_to_site.get(track.track_id, state.site_id)
+            state.site_id = site_id or state.site_id
             state.zone_id = next((zone_id for zone_id, polygon in self.zones.get(camera_id, ()) if point_in_polygon(*track.anchor, polygon)), "")
             state.in_zone = bool(state.zone_id)
             if state.site_id:

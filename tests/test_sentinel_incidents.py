@@ -84,6 +84,55 @@ class IncidentManagerTests(unittest.TestCase):
         self.assertEqual(manager.open, {})
 
 
+class SeverityTests(unittest.TestCase):
+    """Audit F03: information never raises an incident's severity; corroboration applies once."""
+
+    def test_identity_info_event_never_raises_severity(self):
+        manager = IncidentManager()
+        incident, _ = manager.add_event(event(1, "medium", "zone_entry"))
+        manager.add_event(event(2, "medium", "dwell"))
+        manager.add_event(event(3, "info", "identity"))
+        self.assertEqual(incident.severity, "medium")
+        self.assertEqual(incident.title, "dwell 2", "an info event does not take over the title")
+
+    def test_info_events_after_corroboration_do_not_ratchet(self):
+        manager = IncidentManager()
+        incident, _ = manager.add_event(event(1, "low", "zone_entry"))
+        manager.add_event(event(2, "low", "dwell"))
+        manager.add_event(event(3, "low", "zone_approach"))
+        self.assertEqual(incident.severity, "medium", "three distinct low behaviours corroborate: one level up")
+        for n, kind in ((4, "activity"), (5, "identity"), (6, "dwell"), (7, "zone_entry")):
+            manager.add_event(event(n, "info" if kind in ("activity", "identity") else "low", kind))
+        self.assertEqual(incident.severity, "medium", "repeated updates apply the corroboration step only once")
+
+    def test_rule_events_held_back_as_info_are_not_behaviours(self):
+        manager = IncidentManager()
+        incident, _ = manager.add_event(event(1, "low", "zone_entry"))
+        manager.add_event(event(2, "info", "dwell", original_severity="medium"))  # cooldown or category switch
+        manager.add_event(event(3, "info", "zone_approach"))
+        self.assertEqual(incident.severity, "low")
+
+    def test_genuine_higher_severity_still_escalates(self):
+        manager = IncidentManager()
+        incident, _ = manager.add_event(event(1, "low", "zone_entry"))
+        manager.add_event(event(2, "info", "identity"))
+        manager.add_event(event(3, "high", "zone_entry"))
+        self.assertEqual(incident.severity, "high")
+        self.assertEqual(incident.peak_event_severity, "high")
+        manager = IncidentManager()
+        incident, _ = manager.add_event(event(1, "medium", "zone_entry"))
+        manager.add_event(event(2, "medium", "dwell"))
+        manager.add_event(event(3, "medium", "repeated_presence"))
+        self.assertEqual(incident.severity, "high", "corroborated medium behaviours still reach high")
+
+    def test_one_animal_level_steps_are_one_behaviour(self):
+        manager = IncidentManager()
+        incident, _ = manager.add_event(event(1, "low", "wildlife_approaching", guardian=True))
+        manager.add_event(event(2, "medium", "wildlife_elevated_concern", guardian=True))
+        manager.add_event(event(3, "medium", "zone_entry"))
+        self.assertEqual(incident.severity, "medium")
+
+
 class AlertPolicyTests(unittest.TestCase):
     def setUp(self):
         self.manager = IncidentManager()

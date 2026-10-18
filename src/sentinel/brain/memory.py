@@ -227,9 +227,12 @@ class BrainMemory:
         scrubbed = 0
         for row in self.store.list_brain_records("assessment", limit=5000):
             changed = False
-            for identity in row.get("identities", {}).values():
+            for site, identity in row.get("identities", {}).items():
                 if identity.get("member_id") == member_id:
-                    identity["member_id"] = ""
+                    # Not just the id: a "household_member" status alone would still single the person out.
+                    row["identities"][site] = {"status": "unverified", "member_id": "", "confidence": 0.0, "evidence": [],
+                                               "caveats": ["Consent was withdrawn; earlier recognition was removed."], "routine_used": False,
+                                               "grants": "none"}
                     changed = True
             if changed:
                 scrubbed += 1
