@@ -1212,6 +1212,10 @@ def create_app(service: SentinelService, *, api_token: str | None) -> FastAPI:
 
     add_brain_routes(app, service, require_auth)
 
+    from .interactive.routes import add_routes as add_app_routes  # Interactive Guardian phone app (optional): /api/v1/app
+
+    add_app_routes(app, service, require_auth)
+
     if WEB_DIR.exists():
         app.mount("/static", StaticFiles(directory=WEB_DIR), name="static")
 

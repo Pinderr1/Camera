@@ -106,7 +106,7 @@ Example outcomes (unit tests): a weekday-afternoon front-door visit after three 
 
 ## Owner conversation contracts (Phase 2)
 
-Questions are templated, with no language model. One kind exists today, `visit_expected`: "2 people were seen in Front porch at 19:04. Were you expecting these visitors?" Its quick replies are `expected`, `not_expected` and `unsure`. The question is asked at most once per incident, only about people or vehicles, never about household members, expected visits or routine activity, and within the personality's daily budget. During quiet hours, `deliver_after_ms` is moved to the end of quiet hours, except for urgent reviews.
+Questions are templated, with no language model. One kind exists today, `visit_expected`: "2 people were seen in Front porch at 19:04. Were you expecting these visitors?" Its quick replies are `expected`, `not_expected` and `unsure`. When more people arrive than the owner declared, the question follows up on that declaration instead: "3 people arrived at Front porch (from 19:04), but you mentioned 2. Is the extra person expected?" The owner's answer about an incident outranks the earlier head count when it is reassessed. The question is asked at most once per incident, only about people or vehicles, never about household members, expected visits or routine activity, and within the personality's daily budget. During quiet hours, `deliver_after_ms` is moved to the end of quiet hours, except for urgent reviews.
 
 Replies are given as a quick-reply id or as free text, which a small predictable matcher maps to a reply id, or leaves unanswered with a request to choose. "Not sure" and "not expected" are never read as agreement, and "No worries, it's my friend" is ambiguous.
 
@@ -156,7 +156,7 @@ Other preferences: `questions_per_day` (override), `quiet_hours`, `language` (on
 
 - **Fence peeking or climbing, and window activity:** these need body-pose or keypoint evidence and labelled footage. Until then, draw a `restricted` or `perimeter` zone along the fence or below windows and use the existing rules (`zone_entry`, `dwell`, `zone_approach`, `repeated_presence`).
 - **Liveness and anti-spoofing** for face recognition (also blocks sale; see identity.md).
-- **A conversational model, push delivery of questions, the mobile app, accounts:** Phase 2. Questions are stored and published, but not pushed.
+- **A conversational model and accounts:** the phone app, push and a local deterministic conversation are built in the Interactive Guardian ([interactive.md](interactive.md)); no language model and no per-user accounts yet.
 - **Calibrated confidence:** this needs labelled footage from real properties.
 - **Member-level routines** (for example "Alex usually arrives at 17:00"): this needs an owner decision, because activity records hold no identities today.
 - **HTTP ingestion for non-camera sources:** the contract exists, but no external source posts observations yet.

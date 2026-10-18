@@ -175,6 +175,8 @@ def assess(
         if zone_ids and not all(visit.covers_zone(zone_id, zone_type(zone_id)) for zone_id in zone_ids):
             continue
         matching.append(visit)
+    # The owner's answer about this very incident outranks an earlier declaration (whose head count it may exceed).
+    matching.sort(key=lambda visit: visit.incident_id != incident["incident_id"])
     expected_visit = matching[0] if matching else None
     too_many = expected_visit is not None and expected_visit.people is not None and len(people) > expected_visit.people
     if expected_visit is not None:
@@ -245,6 +247,7 @@ def assess(
         "recommended_action": action, "recommended_text": RECOMMENDED_ACTIONS[action],
         "subjects": {"people": len(people), "categories": categories, "site_track_ids": sorted(subjects)},
         "zones": zone_ids, "rule_ids": sorted(rule_ids), "peak_rule_severity": peak, "expected_visit_id": expected_visit.visit_id if expected_visit else "",
+        "declared_people": expected_visit.people if expected_visit else None, "more_than_declared": too_many,
         "identities": fused, "routine": [row for row in routine_rows if "zone_id" in row],
         "alert": alert or {"notified": bool(incident.get("notified_severity")), "severity": incident.get("notified_severity", "")},
         "alert_note": "Whether to notify is decided by the alert policy; this assessment does not change it.",

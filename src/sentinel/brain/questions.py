@@ -58,8 +58,8 @@ def interpret_reply(text: str) -> dict[str, Any]:
     return {"reply_id": reply_id, "trust_request": trust}
 
 
-TRUST_EXPLANATION = ("I've only marked this visit as expected. I don't remember people or treat anyone as trusted from a reply; "
-                     "household members are added only through enrollment with their consent (Setup → Household members).")
+TRUST_EXPLANATION = ("That covers this visit only: I don't remember people or treat anyone as trusted from a reply. "
+                     "Household members are added only through enrollment with their consent (Setup → Household members).")
 
 
 def acknowledgement(reply_id: str | None, trust_request: bool) -> str:
@@ -83,6 +83,12 @@ def question_text(assessment: dict[str, Any], zone_names: dict[str, str]) -> str
     categories = assessment["subjects"]["categories"]
     place = ", ".join(zone_names.get(zone_id, zone_id) for zone_id in assessment["zones"][:2]) or "the property"
     when = _clock(assessment["observed"][0]["time_ms"]) if assessment["observed"] else _clock(assessment["assessed_ms"])
+    declared = assessment.get("declared_people")
+    if people and assessment.get("more_than_declared") and declared:
+        # A follow-up to what the owner said earlier, not a fresh question.
+        extra = people - declared
+        return (f"{people} people arrived at {place} (from {when}), but you mentioned {declared}. "
+                + ("Is the extra person expected?" if extra == 1 else f"Are the {extra} extra people expected?"))
     if people:
         who = "A person was" if people == 1 else f"{people} people were"
         identities = [identity["status"] for identity in assessment.get("identities", {}).values()]

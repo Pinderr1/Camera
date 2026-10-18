@@ -257,6 +257,9 @@ def validate_config(config: dict[str, Any]) -> None:
     from .brain.settings import validate_brain
 
     validate_brain(config, errors)
+    from .interactive.settings import validate_interactive
+
+    validate_interactive(config, errors)
     _validate_drone_and_channels(config, errors)
 
     api = config.get("api", {})

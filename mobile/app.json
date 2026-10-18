@@ -1,0 +1,31 @@
+{
+  "expo": {
+    "name": "Sentinel",
+    "slug": "sentinel-guardian",
+    "version": "0.1.0",
+    "orientation": "portrait",
+    "userInterfaceStyle": "automatic",
+    "ios": {
+      "bundleIdentifier": "com.example.sentinel.guardian",
+      "infoPlist": {
+        "NSMicrophoneUsageDescription": "Sentinel listens only while you hold the microphone button, to turn your question into text.",
+        "NSSpeechRecognitionUsageDescription": "Sentinel turns your spoken question into text, on this phone when possible.",
+        "NSAppTransportSecurity": { "NSAllowsLocalNetworking": true }
+      }
+    },
+    "android": {
+      "package": "com.example.sentinel.guardian",
+      "permissions": ["android.permission.RECORD_AUDIO", "android.permission.POST_NOTIFICATIONS"],
+      "blockedPermissions": ["android.permission.ACCESS_FINE_LOCATION", "android.permission.ACCESS_COARSE_LOCATION", "android.permission.CAMERA"]
+    },
+    "plugins": [
+      "expo-secure-store",
+      "expo-video",
+      ["expo-notifications", { "defaultChannel": "guardian" }],
+      ["expo-speech-recognition", {
+        "microphonePermission": "Sentinel listens only while you hold the microphone button, to turn your question into text.",
+        "speechRecognitionPermission": "Sentinel turns your spoken question into text, on this phone when possible."
+      }]
+    ]
+  }
+}

@@ -76,7 +76,8 @@ History: the repo started as CameraAI, a senior night-safety monitor (`src/senio
 | Dataset library (`docs/datasets.md`): splits (validation = tuned on, test = independent, private), 14 Commons clips in `config/lab/videos.json` | 9 of 14 downloaded (Commons rate limit); **test clips unlabelled** |
 | Training workflow (`python -m sentinel.training`): error/correction collection, licence- and split-gated COCO export, consented local personalization, fine-tuning plan, model registry with hash, test-split promotion gate and rollback (`docs/training.md`) | Built and unit-tested. **No model trained; training needs owner approval** |
 | Sentinel Brain (optional, off by default; owner's request 2026-10-17): hardware-independent observation contracts and source policies, incremental routine memory (weekday/weekend × hour, half-life decay, aggregates only), identity evidence fusion (face × HMAC-signed paired-phone presence; routine never counts; grants nothing), explainable advisory incident assessments, memory layers in `brain_records` (retention, deletion, DPAPI owner text), Phase 2 contracts (questions, quick replies, replies, temporary expected visits, feedback/corrections, conversation, context, personalities), `/api/v1/brain`, `brain.*` SSE topics (`docs/brain.md`) | Built; unit and end-to-end tests through the real stack (`tests/test_sentinel_brain.py`); alerts proven unchanged with it on. **Synthetic data only; no real routine, owner replies or paired phone. No fence-climbing/peeking detection (needs pose + labelled footage); no liveness** |
-| Accounts/multi-user, mobile app, cloud relay, HTTPS deployment | Not started (see `ROADMAP.md`) |
+| Interactive Guardian (Phase 2; optional, off by default, needs the brain; owner's request 2026-10-18): phone pairing with one-time codes and hashed device tokens, ordered deduplicated feed with long-poll sync and reconnection, Expo push (off by default, minimal content), local deterministic Guardian conversation (status, history with outage caveats, why-alerted, cameras, honest same-vehicle answer, feedback, answers, follow-up context), temporary expected visits and watches, owner-confirmed weekly preferences, memory review/deletion by category, `/api/v1/app`, Expo app in `mobile/`, `scripts/guardian_demo.py` (`docs/interactive.md`) | Built; backend, API and end-to-end tests through the real stack (`tests/test_sentinel_interactive.py`), app logic tests (`node --test`). **App not yet installed or run on a phone; no language model in the conversation; no accounts (every paired phone is the owner)** |
+| Accounts/multi-user, cloud relay, HTTPS deployment | Not started (see `ROADMAP.md`) |
 
 ## Repository map
 
@@ -142,6 +143,9 @@ src/sentinel/            the Sentinel brain (current product)
                          recommended actions), routine (incremental baselines), identity_fusion + presence (paired phones), expectations
                          (expected visits, declaration parser), reasoning (assess / assess_activity), questions, preferences, memory
                          (short-term + brain_records layers), service (bus worker + owner actions) (all stdlib); routes (/api/v1/brain)
+  interactive/           Interactive Guardian (optional, off by default, needs brain/; docs/interactive.md): settings, devices (pairing, tokens),
+                         outbox (feed + sync), push (Expo), conversation (local intents), service (bus -> feed/push, watches, weekly visits)
+                         (all stdlib); routes (/api/v1/app), __main__ (pair/list/revoke CLI)
   identity/              household-member recognition (optional, off by default; docs/identity.md): settings, matching (statuses from
                          several observations), gallery (consent records + DPAPI-encrypted templates), monitor (recognition zones,
                          per-track evidence, cross-camera status), validate (all stdlib); faces (YuNet + SFace via OpenCV; edge),
@@ -206,6 +210,9 @@ docs/brain.md                  Sentinel Brain: pipeline, source policies, memory
 docs/identity.md               household-member recognition (consent, statuses, privacy, rules, models, measurements, legal status) and the drone person standoff
 ROADMAP.md                     phased implementation roadmap
 sources.md                     license and reuse audit
+mobile/                        Sentinel phone app (Expo / React Native, TypeScript): App.tsx, src/ (api, sync, notifications, voice, screens, logic/feed.ts + node tests)
+scripts/guardian_demo.py       Interactive Guardian demo: simulated visitors + simulated phone through the real stack
+docs/interactive.md            Interactive Guardian: parts, intents, memory categories, security, reliability, limits
 src/senior_safety/, webapp/, scripts/, integrations/, data/   legacy CameraAI (frozen)
 ```
 
@@ -226,6 +233,9 @@ python -m sentinel run --config config/sentinel.local.json --env-file <secrets.e
 python -m sentinel service install|start|status|stop|uninstall --config ...   # Windows background start (Task Scheduler)
 python -m sentinel backup create|list|verify|restore [NAME] --config ...
 python scripts/reliability_smoke.py                       # failure drill, ~35 s, prints PASS/FAIL
+python scripts/guardian_demo.py                            # Interactive Guardian demo (simulated visitors and phone)
+python -m sentinel.interactive pair|list|revoke --config ...   # phone pairing for the app (docs/interactive.md)
+cd mobile; npm test                                        # app logic tests (node --test, nothing to install)
 python scripts/fetch_face_models.py                        # household-member recognition models (optional)
 python -m sentinel.identity consent|add|enroll|list|remove --config ...   # consented enrollment and withdrawal (docs/identity.md)
 python scripts/identity_eval.py --out bench_runs/identity  # face-pair separation on MOT16-09 (not a home accuracy figure)
@@ -289,7 +299,7 @@ Each camera runs a `CameraWorker` thread. The worker applies privacy masks, skip
 
 - Every new rule type, event type, or alert behaviour needs a unit test, and ideally a scenario in `config/scenarios/` with an assertion in `tests/test_sentinel_scenarios.py`. Tune rules with `replay` before touching thresholds in live config.
 - **Detection, tracking, or rule changes must be re-measured with `sentinel.bench` against the previous run, and the result recorded in the ROADMAP findings.** Never quote accuracy without naming the labeled footage behind it. Synthetic degradations and unlabeled clips never support accuracy claims.
-- Keep the core (`models`, `tracker`, `engine`, `correlation`, `incidents`, `store`, `health`, `supervisor`, `drone/manager`, `drone/ardupilot`, `drone/mission`, `drone/pairing`, `drone/observation`, `drone/standoff`, `companion/`, `brain/` except `routes`, and `identity/` except `faces`, `service` and `routes`) free of OpenCV, numpy, and FastAPI imports.
+- Keep the core (`models`, `tracker`, `engine`, `correlation`, `incidents`, `store`, `health`, `supervisor`, `drone/manager`, `drone/ardupilot`, `drone/mission`, `drone/pairing`, `drone/observation`, `drone/standoff`, `companion/`, `brain/` and `interactive/` except their `routes`, and `identity/` except `faces`, `service` and `routes`) free of OpenCV, numpy, and FastAPI imports.
 - Drone changes that touch MAVLink, routes or failsafes need a SITL test in `tests/test_sentinel_drone_sitl.py` (run with SITL up) besides unit tests.
 - New config keys must be validated in `config.validate_config` and documented in `docs/architecture.md`.
 - API changes are additive under `/api/v1`. Breaking changes go to `/api/v2`. Update `docs/api.md`.
@@ -320,6 +330,8 @@ Each camera runs a `CameraWorker` thread. The worker applies privacy masks, skip
 **AI Test Lab, dataset library and training workflow are on `main` (2026-10-17, owner's request):** evaluation tooling only; live behaviour unchanged.
 
 **Sentinel Brain is on `main` (2026-10-17, owner's request)**, off by default (`brain.enabled`) and advisory only: it never changes alerts, rules, config or devices, and a reply never enrolls anyone or grants lasting trust. Letting it influence notifications needs a separate owner decision after a real-camera pilot review.
+
+**Interactive Guardian (Phase 2) is on `main` (2026-10-18, owner's request)**, off by default (`interactive.enabled`, needs `brain.enabled`). The phone acts for the owner only through `/api/v1/app`; the conversation is local and deterministic; replies never enroll anyone or grant trust, temporary instructions never change rules or alerts, and alert-behaviour changes need confirmation. A language model may only map text to the same structured intents, through the Guide's provider privacy boundary.
 
 **Wilderness Guardian is on `main` (2026-10-16, owner's decision)** as an optional track. All of it is off by default (`guardian.enabled`, `guardian.species_classifier.enabled`). Guardian work may continue on `main` only if V1 behaviour stays unchanged while those switches are off.
 

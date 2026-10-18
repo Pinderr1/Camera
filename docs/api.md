@@ -279,8 +279,38 @@ Recorded clips through Sentinel's real AI (docs/test-lab.md). All endpoints need
 
 `Notification.kind` is `incident`, `escalation`, `health` (coverage problems and recoveries; `incident_id` then holds the outage id), or `system` (for example the installer's test notification).
 
+## Interactive Guardian app
+
+Optional, off by default (`interactive.enabled`, which needs `brain.enabled`). While it is off, every route answers 409. See [interactive.md](interactive.md).
+
+The first three routes use the hub's normal authentication (the owner on the hub). `pair` needs only a valid one-time code. Every other route needs `Authorization: Bearer <device token>` from pairing, and answers 401 for an unknown or revoked phone. A phone token is not the hub token: it works only here.
+
+| Method | Path | Body / notes |
+| --- | --- | --- |
+| POST | `/api/v1/app/pairing-codes` | Hub auth. Returns `{"code": "ABCD-EFGH", "expires_ms"}`: one use, `pairing_code_minutes` |
+| GET / DELETE | `/api/v1/app/devices`, `/api/v1/app/devices/{id}` | Hub auth. Paired phones (`device_id`, `name`, `platform`, `paired_ms`, `last_seen_ms`, `push_enabled`); DELETE revokes at once |
+| GET | `/api/v1/app/status` | Hub auth. `enabled`, `devices`, `outbox_head`, `push` (provider, content, sent, failed), `dropped`, `errors` |
+| POST | `/api/v1/app/pair` | `{"code", "name", "platform"}`. Returns `{"device_id", "token"}` (shown once). 403 for a wrong, used or expired code; at most 5 failures per 10 minutes |
+| GET / DELETE | `/api/v1/app/me` | This phone (`voice` preferences included); DELETE unpairs it |
+| PUT | `/api/v1/app/me/push-token` | `{"push_token": "ExponentPushToken[...]"}`. Returns whether push is on at the hub |
+| PUT | `/api/v1/app/me/voice` | `{"speak_replies", "language", "voice", "rate", "on_device_recognition_only"}` |
+| GET | `/api/v1/app/sync` | `?after=<seq>&wait=<s ≤ 25>`. Returns `items[]` (`seq`, `kind`: question / alert / incident / chat / coverage / watch / answered / system, `created_ms`, `dedupe_key`, `payload`), `last_seq`, `gap` (reload your lists), `head`. A long poll: waits until something arrives after `after` |
+| GET | `/api/v1/app/home` | `status_text`, `coverage`, `open_incidents[]` and `recent_incidents[]` (each with `assessment`), `questions[]`, `expected_visits[]`, `watches[]`, `outbox_head`, `settings` |
+| GET | `/api/v1/app/incidents`, `/api/v1/app/incidents/{id}` | The list (with assessments), and one incident as `brain.recall` (incident, events, assessment, questions, conversation, feedback) |
+| POST | `/api/v1/app/incidents/{id}/actions` | `{"action": "expected\|friends_family\|false_alarm\|not_sure\|not_expected\|investigate\|real_concern", "note"}`. Answers the incident's open question when there is one, otherwise records feedback; `investigate` acknowledges; `real_concern` also protects the recordings. Returns `text`, `incident` and `household_members_changed: false` |
+| GET / POST | `/api/v1/app/questions`, `/api/v1/app/questions/{id}/answer` | As `/api/v1/brain/questions` |
+| GET / POST | `/api/v1/app/chat` | GET: the conversation (oldest first, guardian questions included). POST `{"text"}`: the Guardian's reply `{"intent", "text", "cards[]", "suggestions[]", "sources[]"}`. Card types: coverage, camera, incident, expected_visit (with `undo`), watch (with `cancel`), proposal, question. Passwords typed into the chat are removed first |
+| POST | `/api/v1/app/proposals/{id}/confirm\|cancel` | Confirms a proposal from the chat (a weekly visit preference) |
+| GET | `/api/v1/app/cameras`, `/api/v1/app/cameras/{id}/snapshot.jpg` | Camera states and the latest privacy-masked picture (`X-Frame-Age-Ms`, `X-Sentinel-Monitoring`) |
+| GET | `/api/v1/app/media/{path}` | Snapshots and clips under the media folder |
+| GET / DELETE | `/api/v1/app/expected-visits[/{id}]`, `/api/v1/app/watches[/{id}]`, `/api/v1/app/weekly-visits[/{id}]` | Temporary instructions and owner-confirmed preferences |
+| GET / PUT | `/api/v1/app/settings` | `preferences` (brain), `sensitivity`, `arm_mode`, `push`, `voice`. PUT accepts the brain preference fields; `sensitivity` or `arm_mode` need `"confirm": true` (otherwise 428) |
+| GET | `/api/v1/app/memory` | By category: `temporary_instructions`, `owner_confirmed_preferences`, `verified_identity` (household members, names only), `learned_routines`, `owner_feedback`, `uncertain`, `retention_days` |
+| DELETE | `/api/v1/app/memory/{layer}` | `conversation`, `feedback`, `routine`, `expected_visits`, `assessments`, `watches`, `weekly_visits` |
+| GET / DELETE | `/api/v1/app/household[/{member_id}]` | Household members. DELETE withdraws consent (`{"confirm": true}`, otherwise 428). Enrollment stays on the hub |
+
 ## Mobile app notes
 
-- Use the same endpoints. Live updates come from SSE, or from MQTT where a broker is reachable.
-- Push delivery today is ntfy (self-host for production). A native app would register for APNs/FCM through a future `/api/v1/push-clients` endpoint (Phase 3; `/api/v1/devices` is the hardware registry), with push payloads carrying only the incident id and title. The app fetches details over the authenticated API.
+- The Sentinel app (`mobile/`) uses `/api/v1/app` above. Other clients can use the same endpoints with the hub token. Live updates come from SSE, or from MQTT where a broker is reachable.
+- Push: the app registers an Expo push token. Push through Expo is off unless `interactive.push.provider` is `expo`, and its content is minimal by default (only a sequence number and a generic line). The app fetches details over the authenticated API. ntfy remains the hub-wide notification channel.
 - Treat `summary` and `title` as display text. Do not parse them; use `event_type`, `reason_codes`, and `details`.

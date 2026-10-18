@@ -44,6 +44,14 @@ V1 software is frozen at the drone-reliability and accessories/FLAME commits of 
   - planner geometry against a real site;
   - any physical aircraft, aerial footage or accessory.
 
+## Interactive Guardian: Phase 2 vertical slice (2026-10-18, owner's request)
+
+An exception to the freeze that the owner asked for. It is off by default (`interactive.enabled`, which needs the brain). Detection, rules and alerts are unchanged, and a declared visit never hides a high-severity alert (tested). Details: [docs/interactive.md](docs/interactive.md).
+- **Built:** phone pairing (one-time codes, hashed device tokens, immediate revocation); an ordered, deduplicated phone feed with long-poll sync and reconnection; Expo push (off by default, minimal content); a local deterministic Guardian conversation answering from recorded data with sources and stated gaps (status, history with outage caveats, why-alerted, cameras, honest same-vehicle answer, feedback, question answers, follow-up context, personality wording); temporary expected visits (Undo) and watches; owner-confirmed weekly visit preferences; memory review and deletion by category; `/api/v1/app`; the Expo app (`mobile/`: Guardian, Activity, Incident, Settings, notifications with quick replies, optional voice); `scripts/guardian_demo.py`. Brain fixes: the follow-up question when more people arrive than declared, and the owner's answer about an incident outranking an earlier head count.
+- **Tested:** `tests/test_sentinel_interactive.py` (pairing, auth, revocation, feed, push, the end-to-end loop, follow-ups, safety refusals, redaction, settings confirmation, restart, the full API with a LAN host) and `node --test` for the app logic. **Synthetic data only.**
+- **Not built or not verified:** the app has not been installed or run on a phone; voice input needs a development build; there is no language model in the conversation (a provider-backed intent mapper must go through `assistant.privacy`); no accounts (every paired phone is the owner); no live video to the phone; English only.
+- **Next:** install the app on one Android phone over the home Wi-Fi or Tailscale against the demo config; then a real-camera pilot with push on and minimal content; then accounts and roles (Phase 2 pilot hardening).
+
 ## Audit fixes F02, F03, F04, F12 (2026-10-17, critical bugs; `docs/audit-2026-10-17.md`)
 
 Each was reproduced on `main` before fixing and has regression tests (tracker, incidents, correlation, identity, and end to end through the brain in `tests/test_sentinel_brain.py`).

@@ -155,6 +155,13 @@ Full detail: [brain.md](./brain.md). An advisory layer over the pipeline above: 
 - `brain/questions.py`, `brain/expectations.py`, `brain/preferences.py`: owner questions with quick replies, reply interpretation, temporary expected visits and the declaration parser, personalities.
 - `brain/memory.py`: short-term memory and the long-term layers in the `brain_records` table (owner text DPAPI-encrypted). `brain/service.py`: the bus subscriber, worker and owner actions. `brain/routes.py`: `/api/v1/brain`.
 
+### 16. Interactive Guardian (`interactive/`, off by default; needs the brain)
+Full detail: [interactive.md](./interactive.md). The owner's phone app on top of the brain.
+- `interactive/devices.py`: one-time pairing codes and device tokens (SHA-256 of the secret stored in `brain_records`; every request re-reads the record, so revocation is immediate).
+- `interactive/outbox.py`: ordered, deduplicated feed for phones (sync after a sequence number, long-poll wait); `interactive/push.py`: Expo push, off by default, minimal content.
+- `interactive/conversation.py`: deterministic local intents answered from the event store, brain and camera health, with sources, honest gaps and per-phone context; temporary expected visits and watches; weekly preferences as confirmed proposals.
+- `interactive/service.py`: bus traffic (brain questions, notifications, assessments, coverage, events) -> outbox and push; quiet-hours delivery; weekly preferences -> that day's expected visit. `interactive/routes.py`: `/api/v1/app`. App: `mobile/` (Expo / React Native).
+
 ## Configuration editing (`site_config.py`, `credentials.py`)
 - `SiteConfigManager` owns the editable config. `load_effective` prefers `<storage>/site.json` over the file the service was started with (which is never modified). Every mutation is validated as a whole, written atomically (10 backups in `config_history/`), and then passed to `SentinelService.apply_config`.
 - `apply_config` → `SentinelRuntime.reconfigure`: rebuilds the engine (zones, rules, topology, correlator), alert policy, and incident settings. It keeps open incidents, settings, and history. In-flight tracks restart because zone geometry may have changed. Only camera workers whose config changed are restarted.
@@ -172,6 +179,8 @@ Optional species recognition: `guardian.species_classifier` (enabled, model_dir,
 
 Household-member recognition (`identity/`, off by default): top-level `identity` (enabled, zones, detector_model, recognizer_model, match_threshold, unknown_below, min_margin, min_agreeing, min_unknown, min_face_px, min_face_score, recheck_s, max_attempts, queue_size, cpu_threads, enroll_min_face_px, enroll_min_photos, max_templates). `zones` is required when enabled and may not name street, sidewalk or ignore zones. Rule fields `identity_filter` (`any` | `not_known`) and `identity_wait_s` (0–10, `zone_entry` only). Camera workers call `runtime.identity_frame()` after each processed frame; `IdentityMonitor.requests` picks person tracks in recognition zones that are due, the camera thread copies the upper part of each box, and one `IdentityService` worker (bounded queue) finds the face, compares its template with the gallery, discards the template and hands only the verdict to `IdentityMonitor.result` under the runtime lock. The engine reads `identity_lookup(site_track_id)` only when recognition is on. Status changes become `identity` info events. The gallery is `<storage>/identity/gallery.dat` (DPAPI). See [identity.md](./identity.md).
 
+Interactive Guardian (`interactive/`, off by default): top-level `interactive` (enabled, pairing_code_minutes, max_devices, outbox_days, watch_max_hours, push {provider none|expo, content minimal|summary}); `enabled` requires `brain.enabled`. Validated in `interactive/settings.validate_interactive`. `interactive.routes.add_routes` starts the service with the API (and restarts or stops it on the next request after a config edit). Records live in `brain_records` (kinds app_device, app_pairing, app_outbox, app_context, app_watch, app_standing). See [interactive.md](./interactive.md).
+
 Sentinel Brain (`brain/`, off by default): top-level `brain` (enabled, routine_half_life_days, routine_min_days, rare_rate, common_rate, routine_max_keys, short_term_minutes, short_term_max, queue_size, presence_max_age_s, expected_visit_max_hours, encrypt_text, retention_days {assessment, question, message, feedback, expected_visit, memory_update}). Validated in `brain/settings.validate_brain`. The runtime builds `BrainService` when enabled; bus callbacks only enqueue, and `housekeeping` queues finished visits and a minute tick, and reports the `brain` health component. Records live in `brain_records` (`sentinel.db`). See [brain.md](./brain.md).
 
 New rule type `zone_approach` (`zones` required; `within` 0.1–20 body heights, default 2; `min_closing` 0.2–20, default 1; `window_s` 1–60, default 4).
@@ -185,6 +194,7 @@ Runtime settings (arm mode, sensitivity, notifications on/off) are changed throu
 - One thread per camera: the capture reader (OpenCV sources only) plus the worker, owned by `WorkerSupervisor`.
 - `SentinelRuntime` serializes engine, incident, and store access with an `RLock`.
 - Separate threads handle housekeeping (1 s: supervision, expiry, incident close, escalations, camera health; 10 s: run-state heartbeat; 15 s: resource sampling; 60 s: storage guard; hourly: retention; daily: backup, on its own short-lived thread), the drone safety loop (0.5 s), and the notification dispatcher.
+- The optional Interactive Guardian runs one worker thread (bounded queue) for the phone feed and push; app long-polls (`/api/v1/app/sync`) wait at most 25 s on a condition variable in the API's thread pool.
 - The optional Sentinel Brain runs one worker thread fed by a bounded queue. Its lock order is brain → runtime: the worker never takes the runtime lock, and the runtime never waits for the brain.
 - Under `sentinel run`, a separate supervisor process owns the server process.
 - Uvicorn serves the API on its own event loop. SSE subscribers receive bus messages through `loop.call_soon_threadsafe`.
