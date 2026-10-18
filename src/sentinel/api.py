@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import asyncio
 import hmac
+import ipaddress
 import json
 import time
 from pathlib import Path
@@ -198,9 +199,84 @@ class CompanionReportBody(BaseModel):
     sent_ms: int | None = None
 
 
+SAFE_METHODS = {"GET", "HEAD", "OPTIONS"}
+
+
+def _hostname(host: str) -> str:
+    host = host.strip().lower()
+    if host.startswith("["):
+        return host[1:host.find("]")] if "]" in host else host
+    return host.rsplit(":", 1)[0] if host.count(":") == 1 else host
+
+
+def _is_loopback(name: str) -> bool:
+    if name == "localhost":
+        return True
+    try:
+        return ipaddress.ip_address(name).is_loopback
+    except ValueError:
+        return False
+
+
+class BrowserGuard:
+    """Host and Origin checks in front of every route (pure ASGI, so SSE and MJPEG
+    streams pass untouched).
+
+    - Without a token the API is for this machine only: the Host header must name
+      loopback (or a name in `api.allowed_hosts`), so a web page whose own name
+      resolves to 127.0.0.1 (DNS rebinding) is refused. With a token, Host is checked
+      only when `api.allowed_hosts` is set.
+    - A browser request that changes something must come from the dashboard's own
+      origin (Origin equal to the Host, or to X-Forwarded-Host from a reverse proxy;
+      a browser cannot add that header cross-origin without a CORS preflight, which
+      Sentinel never grants) or from `api.allowed_origins`. A cross-site browser request
+      to /api is refused whatever its method. Clients that are not browsers send no
+      Origin and are unaffected; the bearer token still applies to them."""
+
+    def __init__(self, app: Any, *, strict_hosts: bool, allowed_hosts: set[str], allowed_origins: set[str]) -> None:
+        self.app = app
+        self.strict_hosts = strict_hosts
+        self.allowed_hosts = {name.lower().strip("[]") for name in allowed_hosts}
+        self.allowed_origins = {origin.lower().rstrip("/") for origin in allowed_origins}
+
+    def problem(self, scope: dict[str, Any]) -> tuple[int, str] | None:
+        headers = {key.decode("latin-1").lower(): value.decode("latin-1") for key, value in scope.get("headers", [])}
+        host = headers.get("host", "")
+        name = _hostname(host)
+        if (self.strict_hosts or self.allowed_hosts) and not (_is_loopback(name) or name in self.allowed_hosts):
+            return 400, "this address is not allowed for Sentinel (add it to api.allowed_hosts if it is your own proxy or VPN name)"
+        origin = headers.get("origin")
+        fetch_site = headers.get("sec-fetch-site", "")
+        if origin is not None:
+            same = {f"{scope.get('scheme', 'http')}://{host}".lower()} | {f"{scheme}://{value.strip()}".lower()
+                                                                           for value in [headers.get("x-forwarded-host", "")] if value
+                                                                           for scheme in ("http", "https")}
+            if origin.lower().rstrip("/") not in same | self.allowed_origins and (scope["method"] not in SAFE_METHODS or fetch_site == "cross-site"):
+                return 403, "requests from other websites are not accepted"
+        elif fetch_site == "cross-site" and scope["path"].startswith("/api/"):
+            return 403, "requests from other websites are not accepted"
+        return None
+
+    async def __call__(self, scope: dict[str, Any], receive: Any, send: Any) -> None:
+        if scope["type"] in ("http", "websocket"):
+            refused = self.problem(scope | {"method": scope.get("method", "GET")})
+            if refused:
+                from fastapi.responses import JSONResponse
+
+                if scope["type"] == "websocket":
+                    await send({"type": "websocket.close", "code": 1008})
+                    return
+                await JSONResponse({"detail": refused[1]}, status_code=refused[0])(scope, receive, send)
+                return
+        await self.app(scope, receive, send)
+
+
 def create_app(service: SentinelService, *, api_token: str | None) -> FastAPI:
     runtime = service.runtime
     app = FastAPI(title="Sentinel API", version="1.0", docs_url="/api/docs", openapi_url="/api/openapi.json")
+    api_settings = service.config.get("api", {})
+    app.add_middleware(BrowserGuard, strict_hosts=not api_token, allowed_hosts=set(api_settings.get("allowed_hosts", [])),
+                       allowed_origins=set(api_settings.get("allowed_origins", [])))
 
     def require_auth(request: Request) -> str:
         if api_token:
@@ -844,13 +920,19 @@ def create_app(service: SentinelService, *, api_token: str | None) -> FastAPI:
     def onboarding_local_devices(_: str = Depends(require_auth)) -> list[dict[str, Any]]:
         return onboarding.list_local_devices()
 
+    def saved_masks(camera_id: str) -> list:
+        camera = next((c for c in site.config.get("cameras", []) if c["id"] == camera_id), None) or runtime.camera_configs.get(camera_id) or {}
+        return list(camera.get("privacy_masks") or [])
+
     @app.post("/api/v1/onboarding/test")
     def onboarding_test(body: dict[str, Any], actor: str = Depends(require_auth)) -> dict[str, Any]:
         """Test a camera before or after saving. Returns a draft id that the save
         call can reference; the draft (with any password) stays on the server."""
+        # A saved camera's preview is masked like its live view (fails closed); new cameras have no masks yet.
+        masks = saved_masks(body["camera_id"]) if body.get("camera_id") else None
         if body.get("camera_id") and "source" not in body:
             camera = camera_or_404(body["camera_id"])
-            result = onboarding.test_source(site.config_source(body["camera_id"]), runtime.secrets.get)
+            result = onboarding.test_source(site.config_source(body["camera_id"]), runtime.secrets.get, privacy_masks=masks)
             return result | {"camera_id": camera["id"]}
         if body.get("draft_id"):  # e.g. a source staged by ONVIF inspection
             clean, password = config_call(site.draft, body["draft_id"])
@@ -872,7 +954,7 @@ def create_app(service: SentinelService, *, api_token: str | None) -> FastAPI:
             existing = site.config_source(body["camera_id"])
             if existing.get("credential") and existing.get("username") == clean.get("username"):
                 test_source["credential"] = existing["credential"]
-        result = onboarding.test_source(test_source, site.lookup_for(lookup_extra))
+        result = onboarding.test_source(test_source, site.lookup_for(lookup_extra), privacy_masks=masks)
         runtime.store.audit(actor, "camera_connection_test", {"type": clean.get("type"), "host": clean.get("host", ""), "result": result.get("kind")})
         return result | {"draft_id": draft_id}
 
@@ -885,6 +967,8 @@ def create_app(service: SentinelService, *, api_token: str | None) -> FastAPI:
         """Read profiles from an ONVIF camera and stage its streams as a draft source."""
         try:
             info = onvif.inspect(body["xaddr"], body.get("username", ""), body.get("password", ""))
+        except onvif.OnvifTargetRefused as error:
+            raise HTTPException(status_code=422, detail=str(error)) from None
         except onvif.OnvifError as error:
             return {"ok": False, "kind": str(error), "message": onboarding.ADVICE.get(str(error), f"ONVIF request failed ({error}).")}
         except KeyError:
@@ -954,10 +1038,12 @@ def create_app(service: SentinelService, *, api_token: str | None) -> FastAPI:
         else:
             raise HTTPException(status_code=422, detail="source or draft_id is required")
         try:
-            netdiag.check_target(str(clean.get("host", "")))
+            address = netdiag.check_target(str(clean.get("host", "")))
         except netdiag.TargetRefused as error:
             raise HTTPException(status_code=422, detail=str(error)) from None
-        scan_source = dict(clean, credential="__draft__") if password else clean
+        scan_source = dict(clean, host=address)  # the checked address, not the name again (DNS rebinding)
+        if password:
+            scan_source["credential"] = "__draft__"
         result = onboarding.scan_channels(scan_source, site.lookup_for({"__draft__": password} if password else {}),
                                           probe=service.network.rtsp_probe, max_channels=body.max_channels)
         for channel in result["channels"]:

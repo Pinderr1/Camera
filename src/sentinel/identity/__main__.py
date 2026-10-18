@@ -80,9 +80,17 @@ def main(argv: list[str] | None = None) -> int:
         elif args.command == "remove":
             removed = gallery.remove_member(args.member)
             scrubbed = store.scrub_identity(args.member)
+            from ..brain.memory import scrub_member_records
+
+            try:
+                assessments = scrub_member_records(store, args.member)
+            except Exception as error:  # Sentinel scrubs them at its next start (brain enabled)
+                assessments = None
+                print(f"Stored brain assessments could not be updated now ({error}); Sentinel retries when the brain starts.", file=sys.stderr)
             store.audit(actor, "identity_member_removed", {"member_id": args.member, "templates_deleted": removed["templates_deleted"],
-                                                           "events_scrubbed": scrubbed})
-            print(f"Removed {removed['display_name']}: {removed['templates_deleted']} template(s) deleted, {scrubbed} stored event(s) scrubbed.")
+                                                           "events_scrubbed": scrubbed, "assessments_scrubbed": assessments})
+            print(f"Removed {removed['display_name']}: {removed['templates_deleted']} template(s) deleted, {scrubbed} stored event(s) scrubbed"
+                  + (f", {assessments} brain assessment(s) scrubbed." if assessments is not None else "."))
     except EnrollmentError as error:
         print(f"Refused: {error}", file=sys.stderr)
         return 2

@@ -19,6 +19,7 @@ credentials.py applies, which is none beyond file permissions)."""
 from __future__ import annotations
 
 import base64
+import json
 from collections import OrderedDict, deque
 from typing import Any, Callable
 
@@ -223,18 +224,40 @@ class BrainMemory:
         return {name: sum(self.store.delete_brain_records(kind) for kind in kinds) for name, kinds in layers.items()}
 
     def scrub_member(self, member_id: str) -> int:
-        """Consent withdrawn: remove the member id from stored assessments."""
-        scrubbed = 0
-        for row in self.store.list_brain_records("assessment", limit=5000):
-            changed = False
-            for site, identity in row.get("identities", {}).items():
-                if identity.get("member_id") == member_id:
-                    # Not just the id: a "household_member" status alone would still single the person out.
-                    row["identities"][site] = {"status": "unverified", "member_id": "", "confidence": 0.0, "evidence": [],
-                                               "caveats": ["Consent was withdrawn; earlier recognition was removed."], "routine_used": False,
-                                               "grants": "none"}
-                    changed = True
-            if changed:
-                scrubbed += 1
-                self.store.put_brain_record(f"assess_{row['incident_id']}", "assessment", row["incident_id"], row.get("opened_ms", row["assessed_ms"]), row)
-        return scrubbed
+        """Consent withdrawn: remove the member id from every stored assessment (no page
+        limit, one transaction). Raises sqlite3.Error if the database refuses the change."""
+        return scrub_member_records(self.store, member_id)
+
+    def referenced_members(self) -> set[str]:
+        """Member ids still named by stored assessments (startup check after a restart)."""
+        return {identity["member_id"] for row in self.store.brain_records_containing("assessment", '"member_id": "')
+                for identity in row.get("identities", {}).values() if isinstance(identity, dict) and identity.get("member_id")}
+
+
+WITHDRAWN_IDENTITY = {"status": "unverified", "member_id": "", "confidence": 0.0, "evidence": [],
+                      "caveats": ["Consent was withdrawn; earlier recognition was removed."], "routine_used": False, "grants": "none"}
+
+
+def scrub_member_records(store: Any, member_id: str) -> int:
+    """Rewrite every stored brain assessment naming `member_id`. Also used by the
+    `sentinel.identity remove` command, which runs without the brain."""
+
+    def scrub(row: dict[str, Any]) -> dict[str, Any] | None:
+        identities = row.get("identities") or {}
+        scrubbed = [index for index, identity in enumerate(identities.values())
+                    if isinstance(identity, dict) and identity.get("member_id") == member_id]
+        if not scrubbed:
+            return None
+        for index, site in enumerate(list(identities)):
+            if index in scrubbed:
+                # Not just the id: a "household_member" status alone would still single the person out.
+                identities[site] = dict(WITHDRAWN_IDENTITY)
+        # The identity context lines were written in the same order as the identities.
+        lines = [entry for entry in row.get("context", []) if isinstance(entry, dict) and entry.get("basis") == "identity"]
+        for index in scrubbed:
+            if index < len(lines):
+                lines[index].update(status="unverified", text="Whether a person is a household member is not known.", confidence=0.0,
+                                    caveats=list(WITHDRAWN_IDENTITY["caveats"]))
+        return row
+
+    return store.rewrite_brain_records("assessment", f'"member_id": {json.dumps(member_id)}', scrub)

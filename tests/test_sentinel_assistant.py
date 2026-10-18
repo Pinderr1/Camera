@@ -8,6 +8,7 @@ The Hikvision network mismatch is the regression case: a simulated network from
 config/netsim, never the real one."""
 
 import copy
+import re
 import json
 import tempfile
 import threading
@@ -60,6 +61,58 @@ class PrivacyTests(unittest.TestCase):
         self.assertEqual(aliases.resolve("[ip-2]"), "10.0.0.57")
         self.assertEqual(Aliases(aliases.as_dict()).resolve("[net-1]"), "192.168.1.0/24")
         self.assertEqual(aliases.hide_data({"a": ["10.0.0.57"]}), {"a": ["[ip-2]"]})
+
+    # ---- F01: the boundary before persistence and the provider ----
+
+    def test_quoted_short_and_bare_secrets_are_removed(self):
+        for text, secret in (('my password is "correct horse battery"', "correct horse"), ("password is ab", "ab"),
+                             ("the password for the recorder is 'two words'", "two words"), ("pin 4821", "4821"), ("PIN: 7", "7"),
+                             ('{"password": "a b c"}', "a b c"), ("pass: zz", "zz"), ("password Adm1n!", "Adm1n!"),
+                             ("the ntfy topic is sentinel-home-xyz", "sentinel-home-xyz"), ("api key = k1", "k1")):
+            cleaned, removed = scrub_secrets(text)
+            self.assertTrue(removed, text)
+            self.assertNotRegex(cleaned, rf"(?<![\w-]){re.escape(secret)}(?![\w-])", text)
+        for text in ("I forgot the password for the recorder", "pin the camera to the wall", "the password is wrong", "I need a password reset",
+                     "pass through the gate", "a token of thanks", "the password is case sensitive", "my pin is not working"):
+            self.assertEqual(scrub_secrets(text), (text, False), text)
+
+    def test_ipv6_addresses_are_aliased_but_times_and_macs_are_not(self):
+        aliases = Aliases()
+        hidden = aliases.hide("Camera fd12:3456::4 in fd12:3456::/64, link fe80::1%eth0, URL http://[2001:db8::7]:80/onvif, "
+                              "mapped ::ffff:192.168.1.9, again fd12:3456::4; at 10:30:45, MAC aa:bb:cc:dd:ee:ff")
+        for address in ("fd12:3456::4", "fd12:3456::/64", "fe80::1", "2001:db8::7", "192.168.1.9"):
+            self.assertNotIn(address, hidden)
+        self.assertIn("10:30:45", hidden)
+        self.assertIn("aa:bb:cc:dd:ee:ff", hidden)
+        self.assertEqual(hidden.count("[ip-1]"), 2)
+        self.assertEqual(aliases.reveal(hidden).split(";")[0], "Camera fd12:3456::4 in fd12:3456::/64, link fe80::1%eth0, URL http://[2001:db8::7]:80/onvif, "
+                                                             "mapped ::ffff:192.168.1.9, again fd12:3456::4")
+
+    def test_locations_and_contact_details_are_aliased(self):
+        aliases = Aliases()
+        text = ("We are at 45.42153, -75.69719 (lat 45.4215, lon: -75.6972), or 45°25'17\"N 75°41'49\"W, 24 Sussex Drive, K1M 1M4, "
+                "Range Road 123, call 613-555-0142 or mail owner@example.org. Our site Maple Street 12 has 3 cameras and 2.5 m fences.")
+        hidden = aliases.outbound(text, literals=("Maple Street 12",))
+        for secret in ("45.42153", "-75.69719", "45.4215", "-75.6972", "45°25", "75°41", "Sussex", "K1M 1M4", "Range Road 123", "613-555-0142",
+                       "owner@example.org", "Maple Street"):
+            self.assertNotIn(secret, hidden)
+        self.assertIn("3 cameras and 2.5 m fences", hidden)
+        self.assertEqual(aliases.reveal(hidden), text)
+        self.assertEqual(aliases.resolve_point(aliases.to_alias["geo:45.42153, -75.69719"]), [45.42153, -75.69719])
+        self.assertEqual(aliases.outbound(hidden, literals=("Maple Street 12",)), hidden, "the boundary is idempotent")
+
+    def test_tool_results_lose_location_fields_secrets_and_addresses(self):
+        aliases = Aliases()
+        data = {"site": {"map": {"origin_geo": [45.0, -75.0], "width_m": 40}}, "home_lat": 49.1, "telemetry": {"lat": 49.12, "lon": -122.3},
+                "boundary": [[49.9012, -97.6034], [49.9013, -97.6001]], "host": "fd12::9", "password": "hunter 2",
+                "note": "camera at 10.0.0.5 near 45.42150, -75.69720", "fingerprint": "a" * 64, "gps_fix": "3d", "battery": [87.5, 12.25]}
+        sent = json.dumps(aliases.outbound_data(data))
+        for secret in ("45.0", "-75.0", "49.1", "49.12", "-122.3", "49.9012", "-97.6034", "fd12::9", "hunter", "10.0.0.5", "45.42150"):
+            self.assertNotIn(secret, sent)
+        self.assertIn("a" * 64, sent)  # fingerprints and ids stay usable
+        self.assertIn('"gps_fix": "3d"', sent)
+        self.assertIn("[87.5, 12.25]", sent)
+        self.assertIn('"width_m": 40', sent)
 
     def test_api_keys_cannot_live_in_the_config(self):
         config = load_config("config/sentinel.example.json", resolve_secrets=False)
@@ -115,7 +168,7 @@ class AssistantTestBase(unittest.TestCase):
         self.service = SentinelService(config, start_cameras=self.START_CAMERAS)
         self.service.network = SimulatedNetwork(SCENARIO)
         self.service.start()
-        self.client = TestClient(create_app(self.service, api_token=None))
+        self.client = TestClient(create_app(self.service, api_token=None), base_url="http://127.0.0.1")
         self.assistant = self.service.assistant
         self.cid = self.client.post("/api/v1/assistant/conversations").json()["id"]
 
@@ -309,6 +362,51 @@ class AiLoopTests(AssistantTestBase):
         self.assertFalse(results[1]["is_error"])
         self.assertFalse(diagnosis["reachable"])
         self.assertIn("subnet_mismatch", [f["code"] for f in diagnosis["findings"] if f["status"] == "confirmed"])
+
+    def test_f01_provider_payload_and_saved_conversation_hold_no_secrets_or_location(self):
+        from sentinel.assistant.tools import Tool
+
+        location = {"origin_geo": [45.4215, -75.6972], "camera": "fd12:3456::4", "note": "Mounted at 24 Sussex Drive, 45.42150, -75.69720"}
+        self.assistant.toolbox.tools["get_test_location"] = Tool("get_test_location", "read", "test only", {}, [], lambda args, turn: location)
+        provider = self.use([{"tools": [("get_test_location", {})]}, {"text": "Your camera at [ip-1] near [geo-1] is noted."},
+                             {"text": "Understood."}])
+        message = ('The recorder password is "blue sky 7" and the camera pin is ab. Camera fd12:3456::4 is at 45.42153, -75.69719, '
+                   "24 Sussex Drive, K1M 1M4, phone 613-555-0142.")
+        reply = self.say(message)
+        self.assertIn("fd12:3456::4", reply["text"], "aliases are revealed for the person on this hub")
+        self.say("thanks")  # the history from the first turn is sent again
+        sent = provider.sent_text()
+        for secret in ("blue sky 7", "pin is ab", "fd12:3456::4", "45.42153", "-75.69719", "45.4215", "-75.6972", "45.42150", "Sussex", "K1M 1M4",
+                       "613-555-0142", "Maple Street"):
+            self.assertNotIn(secret, sent, f"{secret} reached the provider")
+        stored = self.conversation_file()
+        self.assertNotIn("blue sky 7", stored)
+        self.assertNotIn("pin is ab", stored)
+        provider_part = json.dumps(json.loads(stored)["provider_messages"])
+        for secret in ("fd12:3456::4", "45.42153", "Sussex"):
+            self.assertNotIn(secret, provider_part, "the stored provider history is the sanitized copy")
+
+    def test_f01_history_saved_by_an_earlier_version_is_cleaned_before_it_is_sent(self):
+        conversation = self.assistant.store.load(self.cid)
+        conversation["provider_name"] = "scripted"
+        conversation["provider_messages"] = [
+            {"role": "user", "content": [{"type": "text", "text": "my password is 'old secret' at 49.28271, -123.12074 on fd00::5"}]},
+            {"role": "assistant", "content": [{"type": "thinking", "thinking": "keep me", "signature": "sig"}, {"type": "text", "text": "Noted."}]}]
+        self.assistant.store.save(conversation)
+        provider = self.use([{"text": "Hello."}])
+        self.say("hello again")
+        sent = provider.sent_text()
+        for secret in ("old secret", "49.28271", "-123.12074", "fd00::5"):
+            self.assertNotIn(secret, sent)
+        self.assertEqual(provider.requests[0]["messages"][1]["content"][0], {"type": "thinking", "thinking": "keep me", "signature": "sig"})
+
+    def test_f01_field_corners_reach_the_tool_through_placeholders(self):
+        provider = self.use([lambda messages: {"tools": [("propose_field", {"name": "North field", "corners": ["[geo-1]", "[geo-2]", "[geo-3]"]})]},
+                             {"text": "Confirm below."}])
+        self.say("Map my field: 49.90120, -97.60340; 49.90130, -97.59000; 49.89000, -97.59500")
+        self.assertNotIn("49.9012", provider.sent_text())
+        [proposal] = [p for p in self.assistant.store.load(self.cid)["pending"].values() if p["kind"] == "flame_field"]
+        self.assertEqual(proposal["params"]["boundary"], [[49.9012, -97.6034], [49.9013, -97.59], [49.89, -97.595]])
 
     def test_history_is_append_only_across_turns(self):
         provider = self.use([{"text": "Hello."}, {"tools": [("list_devices", {})]}, {"text": "Three cameras."}])

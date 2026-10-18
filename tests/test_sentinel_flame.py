@@ -574,7 +574,7 @@ class FlameApiAndGuideTests(unittest.TestCase):
         self.directory = tempfile.TemporaryDirectory()
         self.service = SentinelService(farm_config(self.directory.name), start_cameras=False)
         self.service.runtime.dispatcher.submit = lambda notification: None
-        self.client = TestClient(create_app(self.service, api_token=None))
+        self.client = TestClient(create_app(self.service, api_token=None), base_url="http://127.0.0.1")
         self.cid = self.client.post("/api/v1/assistant/conversations").json()["id"]
 
     def tearDown(self):

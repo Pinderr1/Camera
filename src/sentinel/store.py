@@ -6,7 +6,7 @@ import sqlite3
 import threading
 import time
 from pathlib import Path
-from typing import Any
+from typing import Any, Callable
 
 from .models import SEVERITY_RANK, Incident, SecurityEvent
 
@@ -171,14 +171,14 @@ class EventStore:
     processing. Failures are counted (`write_failures`, `last_error`) so the
     health monitor can report the database as degraded."""
 
-    def __init__(self, path: str | Path) -> None:
+    def __init__(self, path: str | Path, timeout: float = 5.0) -> None:
         self.path = Path(path)
         self.path.parent.mkdir(parents=True, exist_ok=True)
         self._lock = threading.Lock()
         self.write_failures = 0
         self.last_error = ""
         self.last_write_ok = True
-        self._db = sqlite3.connect(self.path, check_same_thread=False)
+        self._db = sqlite3.connect(self.path, check_same_thread=False, timeout=timeout)
         self._db.row_factory = sqlite3.Row
         try:
             with self._lock:
@@ -670,6 +670,35 @@ class EventStore:
         with self._lock:
             rows = self._db.execute(f"SELECT body FROM brain_records WHERE {' AND '.join(clauses)} ORDER BY created_ms DESC LIMIT ?",
                                     (*params, max(1, min(limit, 5000)))).fetchall()
+        return [json.loads(row["body"]) for row in rows]
+
+    def rewrite_brain_records(self, kind: str, contains: str, transform: Callable[[dict[str, Any]], dict[str, Any] | None]) -> int:
+        """Rewrite every record of `kind` whose body contains `contains` (no page limit), in one
+        transaction: all matching records change or none do. `transform` returns the new body,
+        or None to leave a record as it is. Raises sqlite3.Error so a caller that must finish
+        (consent withdrawal) can report the failure instead of claiming success."""
+        try:
+            with self._lock, self._db:
+                rows = self._db.execute("SELECT record_id, body FROM brain_records WHERE kind = ? AND instr(body, ?) > 0",
+                                        (kind, contains)).fetchall()
+                changed = 0
+                for row in rows:
+                    body = transform(json.loads(row["body"]))
+                    if body is not None:
+                        self._db.execute("UPDATE brain_records SET body = ? WHERE record_id = ?", (json.dumps(body), row["record_id"]))
+                        changed += 1
+                return changed
+        except sqlite3.Error as error:
+            self.write_failures += 1
+            self.last_write_ok = False
+            self.last_error = str(error)
+            log.error("brain memory rewrite failed: %s", error)
+            raise
+
+    def brain_records_containing(self, kind: str, contains: str) -> list[dict[str, Any]]:
+        """Every record of `kind` whose body contains `contains`, without a page limit."""
+        with self._lock:
+            rows = self._db.execute("SELECT body FROM brain_records WHERE kind = ? AND instr(body, ?) > 0", (kind, contains)).fetchall()
         return [json.loads(row["body"]) for row in rows]
 
     def delete_brain_records(self, kind: str, *, record_id: str | None = None, before_ms: int | None = None) -> int:

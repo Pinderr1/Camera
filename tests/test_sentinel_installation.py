@@ -356,7 +356,7 @@ class InstallationServiceTests(unittest.TestCase):
         service = SentinelService(config, start_cameras=start_cameras)
         service.start()
         self.addCleanup(service.stop)
-        return service, TestClient(create_app(service, api_token=None))
+        return service, TestClient(create_app(service, api_token=None), base_url="http://127.0.0.1")
 
     def test_drone_first_site_without_cameras(self):
         service, client = self.make(DRONE_FIRST)

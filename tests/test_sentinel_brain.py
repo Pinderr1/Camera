@@ -702,6 +702,104 @@ class AuditFixIntegrationTests(unittest.TestCase):
             runtime.close()
 
 
+def _seed_assessments(store, member_id, count, start=0, other=None):
+    """`count` stored assessments naming `member_id` (and `other` beside it), in one transaction."""
+    rows = []
+    for n in range(start, start + count):
+        identities = {"st_a": {"status": "household_member", "member_id": member_id, "confidence": 0.7}}
+        context = [{"basis": "identity", "status": "household_member", "text": "recognized", "confidence": 0.7}]
+        if other:
+            identities["st_b"] = {"status": "household_member", "member_id": other, "confidence": 0.7}
+            context.append({"basis": "identity", "status": "household_member", "text": "recognized", "confidence": 0.7})
+        body = {"incident_id": f"inc_{n}", "assessed_ms": n + 1, "classification": "household", "summary": "", "identities": identities,
+                "context": context}
+        rows.append((f"assess_inc_{n}", "assessment", f"inc_{n}", n + 1, json.dumps(body)))
+    with store._lock, store._db:
+        store._db.executemany("INSERT OR REPLACE INTO brain_records VALUES (?,?,?,?,?)", rows)
+
+
+class AuditF16Tests(unittest.TestCase):
+    """F16: consent withdrawal scrubs every retained assessment, not one page of 5,000."""
+
+    setUp, tearDown, runtime = EndToEndTests.setUp, EndToEndTests.tearDown, EndToEndTests.runtime
+
+    def test_scrub_covers_every_record_and_keeps_other_members(self):
+        with tempfile.TemporaryDirectory() as folder:
+            store = EventStore(Path(folder) / "sentinel.db")
+            try:
+                _seed_assessments(store, "m_gone", 5001)
+                _seed_assessments(store, "m_gone", 3, start=6000, other="m_kept")
+                _seed_assessments(store, "m_kept", 2, start=7000)
+                memory = BrainMemory(store, BrainSettings(enabled=True))
+                self.assertEqual(memory.scrub_member("m_gone"), 5004)
+                self.assertEqual(store.brain_records_containing("assessment", "m_gone"), [])
+                kept = store.brain_records_containing("assessment", "m_kept")
+                self.assertEqual(len(kept), 5)
+                shared = next(row for row in kept if row["incident_id"] == "inc_6000")
+                self.assertEqual(shared["identities"]["st_a"]["status"], "unverified")
+                self.assertEqual(shared["identities"]["st_b"]["member_id"], "m_kept")
+                self.assertEqual([line["status"] for line in shared["context"]], ["unverified", "household_member"])
+                self.assertEqual(memory.referenced_members(), {"m_kept"})
+                self.assertEqual(memory.scrub_member("m_gone"), 0)  # nothing left to change
+            finally:
+                store.close()
+
+    def test_a_failed_scrub_changes_nothing_and_is_retried(self):
+        runtime = self.runtime([YARD_MEDIUM])
+        try:
+            member = runtime.identity_gallery.add_member("Alex", {"agreed": True, "given_by": "Alex", "relationship": "self", "method": "in_person",
+                                                                  "statement_version": CONSENT_STATEMENT_VERSION}, "owner", 1)
+            _seed_assessments(runtime.store, member["member_id"], 5001)
+            with runtime.store._lock, runtime.store._db:  # the database refuses the 2,500th update (stands in for a full disk)
+                runtime.store._db.execute("CREATE TRIGGER refuse BEFORE UPDATE ON brain_records WHEN NEW.record_id = 'assess_inc_2500' "
+                                          "BEGIN SELECT RAISE(ABORT, 'simulated write failure'); END")
+            removed = runtime.identity_member_removed(member["member_id"], "owner")
+            self.assertIsNone(removed["brain"]["assessments_scrubbed"])
+            self.assertIn("retries", removed["brain"]["scrub_pending"])
+            self.assertEqual(len(runtime.store.brain_records_containing("assessment", member["member_id"])), 5001, "all or nothing")
+            self.assertEqual(runtime.brain.health_report()[0], "degraded")
+            with runtime.store._lock, runtime.store._db:
+                runtime.store._db.execute("DROP TRIGGER refuse")
+            runtime.brain.activity([], at(0, 12), True)  # the minute tick retries
+            runtime.brain.flush(30)
+            self.assertEqual(runtime.store.brain_records_containing("assessment", member["member_id"]), [])
+            self.assertFalse(runtime.brain._scrub_pending)
+        finally:
+            runtime.close()
+
+    def test_restart_scrubs_members_no_longer_in_the_gallery(self):
+        runtime = self.runtime([YARD_MEDIUM], brain={"enabled": False})
+        try:
+            consent = {"agreed": True, "given_by": "Sam", "relationship": "self", "method": "in_person", "statement_version": CONSENT_STATEMENT_VERSION}
+            kept = runtime.identity_gallery.add_member("Sam", consent, "owner", 1)
+            # Records left by an earlier run: a member removed while the brain was off, and one still enrolled.
+            _seed_assessments(runtime.store, "m_removed_offline", 5001, other=kept["member_id"])
+        finally:
+            runtime.close()
+        runtime = self.runtime([YARD_MEDIUM])  # brain on: the start-up check runs on its worker
+        try:
+            runtime.brain.flush(30)
+            deadline = time.monotonic() + 30
+            while runtime.store.brain_records_containing("assessment", "m_removed_offline") and time.monotonic() < deadline:
+                time.sleep(0.1)
+            self.assertEqual(runtime.store.brain_records_containing("assessment", "m_removed_offline"), [])
+            self.assertEqual(len(runtime.store.brain_records_containing("assessment", kept["member_id"])), 5001)
+        finally:
+            runtime.close()
+
+    def test_withdrawal_with_the_brain_off_still_scrubs_old_assessments(self):
+        runtime = self.runtime([YARD_MEDIUM], brain={"enabled": False})
+        try:
+            member = runtime.identity_gallery.add_member("Alex", {"agreed": True, "given_by": "Alex", "relationship": "self", "method": "in_person",
+                                                                  "statement_version": CONSENT_STATEMENT_VERSION}, "owner", 1)
+            _seed_assessments(runtime.store, member["member_id"], 5001)
+            removed = runtime.identity_member_removed(member["member_id"], "owner")
+            self.assertEqual(removed["brain"]["assessments_scrubbed"], 5001)
+            self.assertEqual(runtime.store.brain_records_containing("assessment", member["member_id"]), [])
+        finally:
+            runtime.close()
+
+
 class MemoryEncryptionTests(unittest.TestCase):
     def test_owner_text_is_sealed_at_rest(self):
         with tempfile.TemporaryDirectory() as folder:
@@ -728,7 +826,7 @@ class ApiContractTests(unittest.TestCase):
             config = make_config(rules=[YARD_MEDIUM], brain={"enabled": True}, storage={"dir": folder})
             service = SentinelService(config, start_cameras=False)
             try:
-                client = TestClient(create_app(service, api_token=None))
+                client = TestClient(create_app(service, api_token=None), base_url="http://127.0.0.1")
                 self.assertTrue(client.get("/api/v1/brain").json()["enabled"])
                 now = int(time.time() * 1000)
                 declared = client.post("/api/v1/brain/expected-visits", json={"start_ms": now, "end_ms": now + 3_600_000, "people": 2})
@@ -770,7 +868,7 @@ class ApiContractTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as folder:
             service = SentinelService(make_config(storage={"dir": folder}), start_cameras=False)
             try:
-                client = TestClient(create_app(service, api_token=None))
+                client = TestClient(create_app(service, api_token=None), base_url="http://127.0.0.1")
                 self.assertEqual(client.get("/api/v1/brain").json(), {"enabled": False})
                 self.assertEqual(client.get("/api/v1/brain/questions").status_code, 409)
             finally:

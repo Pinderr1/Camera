@@ -228,26 +228,73 @@ def stage_database_restore(path: str | Path, storage_dir: str | Path) -> dict[st
     return {"staged": True, "backup": Path(path).name}
 
 
-def open_store(storage_dir: str | Path) -> tuple[EventStore, dict[str, Any] | None]:
+class StorageUnavailable(RuntimeError):
+    """The database cannot be used right now (locked by another program, full disk,
+    permissions, I/O error). Not evidence of damage: nothing is moved aside or restored."""
+
+
+_SQLITE_CORRUPT, _SQLITE_NOTADB = 11, 26
+_SQLITE_BUSY, _SQLITE_LOCKED = 5, 6
+_STORAGE_PROBLEMS = {3: "permission denied", 5: "database is busy", 6: "database is locked", 8: "database is read-only", 10: "disk I/O error",
+                     13: "disk is full", 14: "database file cannot be opened"}
+
+
+def _sqlite_code(error: BaseException) -> int | None:
+    code = getattr(error, "sqlite_errorcode", None)
+    return None if code is None else code & 0xFF
+
+
+def is_corruption(error: BaseException) -> bool:
+    """Only SQLite's own verdicts (SQLITE_CORRUPT, SQLITE_NOTADB) count as damage."""
+    code = _sqlite_code(error)
+    if code is not None:
+        return code in (_SQLITE_CORRUPT, _SQLITE_NOTADB)
+    text = str(error).lower()
+    return "malformed" in text or "not a database" in text
+
+
+def _is_busy(error: BaseException) -> bool:
+    code = _sqlite_code(error)
+    return code in (_SQLITE_BUSY, _SQLITE_LOCKED) if code is not None else ("locked" in str(error).lower() or "busy" in str(error).lower())
+
+
+def open_store(storage_dir: str | Path, *, busy_timeout_s: float = 5.0, busy_attempts: int = 3) -> tuple[EventStore, dict[str, Any] | None]:
     """Open the event database, applying a staged restore first, and recover
     from a damaged file: the bad copy is quarantined in `<storage>/recovery/`
     and the newest backup that verifies is restored (or an empty database is
-    started). Returns (store, report or None)."""
+    started). Returns (store, report or None).
+
+    Only demonstrated damage leads to recovery. A lock held by another program is
+    waited for and retried; a lock that persists, a full disk, a permission or I/O
+    error raises StorageUnavailable and leaves every file untouched. The caller must
+    own the storage folder (daemon.acquire_instance) before calling this."""
     storage_dir = Path(storage_dir)
     database = storage_dir / "sentinel.db"
     report = _apply_pending_restore(storage_dir, database)
-    try:
-        store = EventStore(database)
-    except sqlite3.DatabaseError as error:
-        return _recover(storage_dir, database, f"{type(error).__name__}: {error}")
-    try:
-        check = store.quick_check()
-    except sqlite3.DatabaseError as error:
-        check = f"{type(error).__name__}: {error}"
-    if check != "ok":
-        store.close()
-        return _recover(storage_dir, database, check)
-    return store, report
+    for attempt in range(max(1, busy_attempts)):
+        store = None
+        try:
+            store = EventStore(database, timeout=busy_timeout_s)
+            check = store.quick_check()
+        except sqlite3.Error as error:
+            if store is not None:
+                store.close()
+            if is_corruption(error):
+                return _recover(storage_dir, database, f"{type(error).__name__}: {error}")
+            if _is_busy(error) and attempt + 1 < busy_attempts:
+                log.warning("event database is busy (%s); retrying", error)
+                time.sleep(0.5)
+                continue
+            problem = _STORAGE_PROBLEMS.get(_sqlite_code(error) or -1, str(error))
+            raise StorageUnavailable(f"the event database cannot be used right now ({problem}: {error}); "
+                                     "it was not changed. Close other programs using it, or free disk space, and start again.") from error
+        except OSError as error:
+            raise StorageUnavailable(f"the storage folder cannot be used ({error}); nothing was changed") from error
+        if check != "ok":
+            store.close()
+            return _recover(storage_dir, database, check)
+        return store, report
+    raise AssertionError("unreachable")
 
 
 def _apply_pending_restore(storage_dir: Path, database: Path) -> dict[str, Any] | None:

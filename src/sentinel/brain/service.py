@@ -65,6 +65,7 @@ class BrainService:
         self._ids = itertools.count(1)
         self._alerts: dict[str, dict[str, Any]] = {}
         self._withdrawn: set[str] = set()  # household members whose consent was withdrawn
+        self._scrub_pending: set[str] = set()  # withdrawn members whose stored assessments could not be scrubbed yet
         self._unsubscribe = None
         self._thread: threading.Thread | None = None
         self._stopping = threading.Event()
@@ -153,6 +154,10 @@ class BrainService:
         return "degraded", f"brain queue overflowed ({self.dropped} messages skipped); detection and alerts are unaffected"
 
     def _run(self) -> None:
+        try:
+            self._reconcile_withdrawals()
+        except Exception as error:  # contained like any other brain work
+            log.warning("withdrawn-member check skipped: %s", error)
         while True:
             item = self._queue.get()
             try:
@@ -215,6 +220,9 @@ class BrainService:
                     "note": "Drone video is evidence on this incident only; it is never linked to people seen by the fixed cameras."}
                 self._assess(incident_id)
         elif topic == "activity":
+            if self._scrub_pending:
+                for member_id in sorted(self._scrub_pending):
+                    self._scrub(member_id)
             self._on_activity(payload)
 
     def _on_activity(self, payload: dict[str, Any]) -> None:
@@ -647,7 +655,40 @@ class BrainService:
                     if (event.get("details", {}).get("identity") or {}).get("member_id") == member_id:
                         event["details"]["identity"] = dict(removed)
                 entry["key"] = None  # reassessed with the scrubbed evidence on the next update
-            return {"devices_unlinked": len(devices), "assessments_scrubbed": self.memory.scrub_member(member_id)}
+            scrubbed = self._scrub(member_id)
+            result = {"devices_unlinked": len(devices), "assessments_scrubbed": scrubbed}
+            if scrubbed is None:
+                result["scrub_pending"] = "stored assessments could not be updated yet; Sentinel retries every minute and at the next start"
+            return result
+
+    def _scrub(self, member_id: str) -> int | None:
+        """Scrub every stored assessment naming the member (all or none). On a database error
+        the member stays pending and is retried on the minute tick and at the next start."""
+        try:
+            scrubbed = self.memory.scrub_member(member_id)
+        except Exception as error:
+            self._scrub_pending.add(member_id)
+            self.errors += 1
+            self.last_error = f"consent-withdrawal scrub failed: {error}"
+            self._last_problem_ms = _now()
+            log.error("brain could not scrub withdrawn member from stored assessments: %s", error)
+            return None
+        self._scrub_pending.discard(member_id)
+        return scrubbed
+
+    def _reconcile_withdrawals(self) -> None:
+        """At start: stored assessments may still name a member who left the gallery while the
+        brain was off or before a failed scrub (crash, `sentinel.identity remove`). Scrub them.
+        Skipped when the gallery cannot be read, so nobody is scrubbed by mistake."""
+        gallery = self.runtime.identity_gallery
+        gallery.refresh()
+        if gallery.error:
+            return
+        enrolled = {member["member_id"] for member in gallery.members()}
+        with self._lock:
+            for member_id in sorted(self.memory.referenced_members() - enrolled):
+                self._withdrawn.add(member_id)
+                self._scrub(member_id)
 
     def forget(self, layer: str, actor: str) -> dict[str, Any]:
         if layer not in LAYERS + ("all",):

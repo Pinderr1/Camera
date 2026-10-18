@@ -627,7 +627,7 @@ class ApiTests(unittest.TestCase):
             config["storage"] = {"dir": folder}
             service = SentinelService(config, start_cameras=False)
             try:
-                client = TestClient(create_app(service, api_token=None))
+                client = TestClient(create_app(service, api_token=None), base_url="http://127.0.0.1")
                 status = client.get("/api/v1/identity").json()
                 self.assertIn("statement", status["consent"])
                 self.assertEqual(client.post("/api/v1/identity/members", json={"display_name": "Alex", "consent": CONSENT | {"agreed": False}}).status_code, 422)
@@ -648,7 +648,7 @@ class ApiTests(unittest.TestCase):
                 for action in ("identity_member_added", "identity_photos_enrolled", "identity_member_removed"):
                     self.assertIn(action, audit)
             finally:
-                service.runtime.close()
+                service.stop()  # releases the storage folder (sentinel.lock)
 
 
 class StandoffTests(unittest.TestCase):

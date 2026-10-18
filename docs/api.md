@@ -9,6 +9,12 @@ The dashboard and any future mobile app share this one API. Interactive OpenAPI 
 - **Browser:** `POST /api/v1/session {"token": "..."}` sets an HttpOnly, SameSite=Strict cookie (marked Secure over HTTPS), so `<img>` MJPEG and `EventSource` work without the token appearing in URLs. `DELETE /api/v1/session` signs out.
 - Optional header `X-Sentinel-Operator: <name>` sets the actor recorded in the audit log.
 - Remote access: put the server behind a VPN (WireGuard/Tailscale) or an authenticated HTTPS reverse proxy. Never port-forward it.
+- **Host and Origin checks** (every route, before authentication):
+  - Without a token, the `Host` header must name loopback (`127.0.0.1`, `localhost`, `[::1]`) or a name in `api.allowed_hosts`; anything else gets `400`. This blocks DNS rebinding (a web page whose own name resolves to 127.0.0.1). With a token, `Host` is checked only when `api.allowed_hosts` is set.
+  - A browser request that changes something (`POST`, `PUT`, `PATCH`, `DELETE`) must carry an `Origin` equal to the `Host` it was sent to (or to `X-Forwarded-Host` set by a reverse proxy), or listed in `api.allowed_origins`; otherwise `403`. Any browser request to `/api/` marked `Sec-Fetch-Site: cross-site` gets `403`, so another website cannot drive or embed the API. Apps and scripts send no `Origin` and are unaffected; the bearer token still applies to them.
+  - `api.allowed_hosts`: host names or addresses only (e.g. `sentinel.home.arpa`, a Tailscale address). `api.allowed_origins`: origins only (e.g. `https://sentinel.example.net`). Both are validated.
+- Connection tests (`POST /api/v1/onboarding/test`, `/onboarding/onvif/inspect`, `/onboarding/channels`) only reach local or private IPv4 devices: the scheme is checked (RTSP/RTSPS, HTTP/HTTPS), the name is resolved once and that address is used for the connection, ONVIF endpoints and stream addresses a camera reports are kept on the inspected device, and redirects are not followed. A refused ONVIF address returns `422`; a refused test returns `kind: "target_refused"`. File sources must be files on the hub (no URLs or network shares).
+- A connection test of a **saved** camera (`camera_id` present) returns its preview with the camera's privacy masks applied (`privacy_masks_applied`), or no preview at all if masking fails.
 
 ## Resources
 

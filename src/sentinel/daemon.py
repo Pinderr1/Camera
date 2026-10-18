@@ -25,6 +25,7 @@ import logging.handlers
 import os
 import subprocess
 import sys
+import threading
 import time
 from pathlib import Path
 from typing import Any, Callable
@@ -88,6 +89,65 @@ class RunState:
             temporary.replace(self.path)
         except OSError as error:  # a full disk must not stop monitoring
             log.warning("could not write %s: %s", self.path.name, error)
+
+
+class InstanceBusy(RuntimeError):
+    """Another Sentinel process owns this storage folder."""
+
+
+_instances: dict[str, list[Any]] = {}  # lock path -> [open handle, users in this process]
+_instances_lock = threading.Lock()
+
+
+def acquire_instance(storage_dir: str | Path) -> None:
+    """Exclusive OS lock on `<storage>/sentinel.lock`, taken before anything opens,
+    recovers or restores the database or the managed config. Re-entrant within one
+    process (tests and restarts build several services); released by the OS if the
+    process dies, so a crash never leaves a stale lock behind."""
+    folder = Path(storage_dir)
+    folder.mkdir(parents=True, exist_ok=True)
+    key = str((folder / "sentinel.lock").resolve())
+    with _instances_lock:
+        if key in _instances:
+            _instances[key][1] += 1
+            return
+        handle = open(key, "a+b")
+        try:
+            if sys.platform == "win32":
+                import msvcrt
+
+                handle.seek(0)
+                msvcrt.locking(handle.fileno(), msvcrt.LK_NBLCK, 1)
+            else:
+                import fcntl
+
+                fcntl.flock(handle.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except OSError:
+            handle.close()
+            raise InstanceBusy(f"another Sentinel process is already using {folder}") from None
+        _instances[key] = [handle, 1]
+
+
+def release_instance(storage_dir: str | Path) -> None:
+    key = str((Path(storage_dir) / "sentinel.lock").resolve())
+    with _instances_lock:
+        entry = _instances.get(key)
+        if entry is None:
+            return
+        entry[1] -= 1
+        if entry[1] > 0:
+            return
+        del _instances[key]
+        handle = entry[0]
+        try:
+            if sys.platform == "win32":
+                import msvcrt
+
+                handle.seek(0)
+                msvcrt.locking(handle.fileno(), msvcrt.LK_UNLCK, 1)
+        except OSError:
+            pass
+        handle.close()  # closing also drops a POSIX flock
 
 
 def downtime(previous: dict[str, Any] | None, now_ms: int) -> dict[str, Any] | None:

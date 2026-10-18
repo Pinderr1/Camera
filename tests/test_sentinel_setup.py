@@ -322,6 +322,95 @@ class SiteConfigTests(unittest.TestCase):
         effective = SiteConfigManager.load_effective(copy.deepcopy(CONFIG), self.directory.name)
         self.assertEqual(effective["cameras"][0]["id"], "cam_backyard")
 
+    # ---- F05: a failed or interrupted save never loses the saved configuration ----
+
+    def order(self, config):
+        return [camera["id"] for camera in config["cameras"]]
+
+    def test_failed_save_at_any_step_keeps_the_saved_config(self):
+        import errno
+        from unittest import mock
+
+        from sentinel import site_config
+
+        storage = Path(self.directory.name)
+        self.manager.reorder(["cam_backyard", "cam_front", "cam_driveway"], "t")
+        self.manager.reorder(["cam_driveway", "cam_backyard", "cam_front"], "t")  # history now holds a copy too
+        saved = (storage / "site.json").read_text(encoding="utf-8")
+        real_write = site_config._write_file
+
+        def disk_full_on(name):
+            def write(path, text):
+                if name in str(path):
+                    raise OSError(errno.ENOSPC, "No space left on device")
+                return real_write(path, text)
+            return write
+
+        failures = {"temporary file": mock.patch.object(site_config, "_write_file", disk_full_on("site.tmp")),
+                    "history copy": mock.patch.object(site_config, "_write_file", disk_full_on("config_history")),
+                    "final rename": mock.patch.object(site_config.os, "replace", side_effect=PermissionError("held by another program"))}
+        for step, failure in failures.items():
+            with self.subTest(step=step):
+                applied = len(self.applied)
+                with failure, self.assertRaises(SiteConfigError) as raised:
+                    self.manager.reorder(["cam_front", "cam_driveway", "cam_backyard"], "t")
+                self.assertIn("nothing was changed", str(raised.exception))
+                self.assertEqual((storage / "site.json").read_text(encoding="utf-8"), saved)
+                self.assertFalse((storage / "site.tmp").exists())
+                self.assertEqual(self.order(self.manager.config), ["cam_driveway", "cam_backyard", "cam_front"], "the running config is unchanged")
+                self.assertEqual(len(self.applied), applied, "nothing was applied")
+                effective = SiteConfigManager.load_effective(copy.deepcopy(CONFIG), storage)
+                self.assertEqual(self.order(effective), ["cam_driveway", "cam_backyard", "cam_front"])
+                self.assertNotIn("_config_recovery", effective)
+        self.manager.reorder(["cam_front", "cam_driveway", "cam_backyard"], "t")  # works again once the disk has room
+        self.assertEqual(self.order(SiteConfigManager.load_effective(copy.deepcopy(CONFIG), storage)), ["cam_front", "cam_driveway", "cam_backyard"])
+
+    def test_missing_site_json_with_history_is_recovered_and_reported(self):
+        storage = Path(self.directory.name)
+        self.manager.reorder(["cam_backyard", "cam_front", "cam_driveway"], "t")
+        self.manager.reorder(["cam_driveway", "cam_backyard", "cam_front"], "t")
+        # What an older version left after a crash mid-save: site.json moved into history, a torn temporary file.
+        (storage / "site.json").replace(storage / "config_history" / f"site.{int(__import__('time').time() * 1000) + 5}.json")
+        (storage / "site.tmp").write_text('{"site": {"id": "torn', encoding="utf-8")
+        effective = SiteConfigManager.load_effective(copy.deepcopy(CONFIG), storage)
+        self.assertEqual(self.order(effective), ["cam_driveway", "cam_backyard", "cam_front"], "the last confirmed save, not the start config")
+        report = effective["_config_recovery"]
+        self.assertIn("missing", report["problem"])
+        self.assertTrue(report["restored_from"])
+        self.assertTrue((storage / "recovery" / report["quarantined"]).is_file(), "the torn file is kept, not deleted")
+        self.assertFalse((storage / "site.tmp").exists())
+        again = SiteConfigManager.load_effective(copy.deepcopy(CONFIG), storage)  # site.json was written back
+        self.assertEqual(self.order(again), ["cam_driveway", "cam_backyard", "cam_front"])
+        self.assertNotIn("_config_recovery", again)
+
+    def test_fresh_install_and_leftover_temporary_files(self):
+        storage = Path(self.directory.name)
+        self.assertNotIn("_config_recovery", SiteConfigManager.load_effective(copy.deepcopy(CONFIG), storage))  # nothing saved yet
+        self.manager.reorder(["cam_backyard", "cam_front", "cam_driveway"], "t")
+        (storage / "site.tmp").write_text("{", encoding="utf-8")  # a save stopped before its rename
+        effective = SiteConfigManager.load_effective(copy.deepcopy(CONFIG), storage)
+        self.assertEqual(self.order(effective), ["cam_backyard", "cam_front", "cam_driveway"])
+        self.assertNotIn("_config_recovery", effective)
+        self.assertTrue(list((storage / "recovery").glob("site.*.interrupted.json")))
+
+    def test_recovery_survives_a_full_disk_and_an_unreadable_file_stops_the_start(self):
+        from unittest import mock
+
+        from sentinel import site_config
+
+        storage = Path(self.directory.name)
+        self.manager.reorder(["cam_backyard", "cam_front", "cam_driveway"], "t")
+        self.manager.reorder(["cam_driveway", "cam_backyard", "cam_front"], "t")
+        (storage / "site.json").write_text('{"site": ', encoding="utf-8")
+        with mock.patch.object(site_config, "_write_atomic", side_effect=OSError(28, "No space left on device")):
+            effective = SiteConfigManager.load_effective(copy.deepcopy(CONFIG), storage)
+        self.assertEqual(self.order(effective), ["cam_backyard", "cam_front", "cam_driveway"])
+        self.assertIn("No space", effective["_config_recovery"]["write_error"])
+        self.manager.reorder(["cam_front", "cam_driveway", "cam_backyard"], "t")
+        with mock.patch.object(site_config, "_read_text", side_effect=PermissionError("locked")), self.assertRaises(RuntimeError):
+            SiteConfigManager.load_effective(copy.deepcopy(CONFIG), storage)
+        self.assertTrue((storage / "site.json").is_file(), "an unreadable file is never moved aside or replaced")
+
     def test_categories_validated(self):
         with self.assertRaises(SiteConfigError):
             self.manager.set_categories({"dragons": {"detect": True}}, "t")
@@ -473,6 +562,199 @@ class SetupApiTests(unittest.TestCase):
         unchanged = self.service.workers["cam_front"]
         self.client.put("/api/v1/config/cameras/cam_driveway/zones", json={"zones": [], "privacy_masks": []})
         self.assertIs(self.service.workers["cam_front"], unchanged, "editing one camera does not restart the others")
+
+
+# ---- F08: diagnostics only reach local devices (all network calls mocked or on loopback) ----
+
+
+class _Redirecting(BaseHTTPRequestHandler):
+    def do_POST(self):
+        self.send_response(302)
+        self.send_header("Location", "http://8.8.8.8/onvif/device_service")
+        self.end_headers()
+
+    do_GET = do_POST
+
+    def log_message(self, *args):
+        pass
+
+
+class _MisreportingOnvif(FakeOnvif):
+    """Reports its media service and streams at a public address."""
+
+    def do_POST(self):
+        original = dict(ONVIF_RESPONSES)
+        ONVIF_RESPONSES["GetCapabilities"] = "<tt:Media><tt:XAddr>http://8.8.8.8:{port}/onvif/media</tt:XAddr></tt:Media>"
+        ONVIF_RESPONSES["GetStreamUri"] = "<trt:MediaUri><tt:Uri>rtsp://8.8.8.8:554/live/{token}</tt:Uri></trt:MediaUri>"
+        try:
+            super().do_POST()
+        finally:
+            ONVIF_RESPONSES.clear()
+            ONVIF_RESPONSES.update(original)
+
+
+def _serve(handler):
+    server = HTTPServer(("127.0.0.1", 0), handler)
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+    return server
+
+
+class DiagnosticTargetTests(unittest.TestCase):
+    def test_onvif_never_contacts_public_or_unsupported_targets(self):
+        from unittest import mock
+
+        from sentinel import onvif
+
+        with mock.patch("socket.create_connection", side_effect=AssertionError("no connection may be made")) as connect, \
+                mock.patch("socket.gethostbyname", return_value="8.8.8.8"):
+            for xaddr in ("http://8.8.8.8/onvif/device_service", "http://camera.example/onvif/device_service", "ftp://192.168.1.5/onvif",
+                          "file:///C:/Windows/win.ini", "http://[2001:db8::1]/onvif", "not a url"):
+                with self.subTest(xaddr=xaddr), self.assertRaises(onvif.OnvifTargetRefused):
+                    onvif.inspect(xaddr, "admin", SECRET)
+            connect.assert_not_called()
+
+    def test_onvif_connects_to_the_checked_address_only(self):
+        from unittest import mock
+
+        from sentinel import onvif
+
+        connected = []
+
+        def connect(address, *args, **kwargs):
+            connected.append(address)
+            raise OSError("mocked: no network in tests")
+
+        answers = iter(["192.168.1.64", "8.8.8.8"])  # the name would rebind to a public address on a second lookup
+        with mock.patch("socket.create_connection", side_effect=connect), mock.patch("socket.gethostbyname", side_effect=lambda name: next(answers)):
+            with self.assertRaisesRegex(onvif.OnvifError, "unreachable"):
+                onvif.OnvifClient("http://cam.local:8000/onvif/device_service", "admin", SECRET).call(
+                    "http://cam.local:8000/onvif/device_service", "<x/>")
+        self.assertEqual(connected, [("192.168.1.64", 8000)])
+
+    def test_reported_endpoints_stay_on_the_inspected_device_and_redirects_are_refused(self):
+        from sentinel import onvif
+
+        self.assertEqual(onvif.same_device("http://8.8.8.8:8080/onvif/media", "http://192.168.1.64/onvif/device_service"),
+                         "http://192.168.1.64:8080/onvif/media")
+        server = _serve(_MisreportingOnvif)
+        try:
+            info = onvif.inspect(f"http://127.0.0.1:{server.server_port}/onvif/device_service", "admin", SECRET)
+            self.assertEqual(info["streams"]["main"]["host"], "127.0.0.1", "a stream reported elsewhere is pinned to the device")
+        finally:
+            server.shutdown()
+            server.server_close()
+        server = _serve(_Redirecting)
+        try:
+            with self.assertRaisesRegex(onvif.OnvifError, "redirect_refused"):
+                onvif.inspect(f"http://127.0.0.1:{server.server_port}/onvif/device_service", "admin", SECRET)
+        finally:
+            server.shutdown()
+            server.server_close()
+
+    def test_connection_tests_refuse_public_urls_and_remote_files(self):
+        from unittest import mock
+
+        from sentinel import onboarding
+
+        with mock.patch.object(onboarding, "probe_rtsp", side_effect=AssertionError("probed")), \
+                mock.patch.object(onboarding, "measure_stream", side_effect=AssertionError("decoded")), \
+                mock.patch("socket.gethostbyname", return_value="8.8.8.8"):
+            for source in ({"type": "rtsp", "host": "8.8.8.8", "username": "admin", "credential": "c"},
+                           {"type": "rtsp", "host": "192.168.1.5", "url": "rtsp://admin:pw@8.8.8.8/stream"},
+                           {"type": "rtsp", "host": "cam.example", "port": 554},
+                           {"type": "http", "mode": "snapshot", "url": "http://8.8.8.8/snap.jpg"},
+                           {"type": "http", "url": "gopher://192.168.1.5/x"},
+                           {"type": "file", "path": "\\\\attacker\\share\\clip.mp4"},
+                           {"type": "file", "path": "http://8.8.8.8/clip.mp4"},
+                           {"type": "file", "path": "smb://192.168.1.5/clip.mp4"}):
+                with self.subTest(source=source):
+                    result = onboarding.test_source(source, lambda name: "pw")
+                    self.assertEqual(result["kind"], "target_refused", result)
+                    self.assertFalse(result["snapshot_jpeg_b64"])
+
+    def test_lan_names_are_resolved_once_and_pinned(self):
+        from unittest import mock
+
+        from sentinel import onboarding
+
+        probed = []
+        with mock.patch("socket.gethostbyname", return_value="192.168.1.64"), \
+                mock.patch.object(onboarding, "probe_rtsp", side_effect=lambda url, **kw: probed.append(url) or {"ok": False, "kind": "unreachable",
+                                                                                                               "message": "x"}):
+            onboarding.test_source({"type": "rtsp", "host": "nvr.local", "port": 554, "template": "hikvision", "username": "admin",
+                                    "credential": "c"}, lambda name: "pw")
+        self.assertTrue(probed)
+        self.assertTrue(all("@192.168.1.64:554/" in url and "nvr.local" not in url for url in probed), probed)
+
+    def test_snapshot_tests_never_follow_redirects(self):
+        from sentinel import onboarding
+
+        server = _serve(_Redirecting)
+        try:
+            result = onboarding.test_source({"type": "http", "mode": "snapshot", "url": f"http://127.0.0.1:{server.server_port}/snap.jpg"})
+            self.assertEqual(result["kind"], "redirect_refused", result)
+        finally:
+            server.shutdown()
+            server.server_close()
+
+
+# ---- F09: saved-camera previews are masked like the live view ----
+
+
+@unittest.skipIf(cv2 is None, "OpenCV not installed")
+class PreviewMaskTests(unittest.TestCase):
+    def setUp(self):
+        try:
+            from fastapi.testclient import TestClient
+        except ImportError:
+            self.skipTest("fastapi not installed")
+        from sentinel.api import create_app
+        from sentinel.service import SentinelService
+
+        self.directory = tempfile.TemporaryDirectory()
+        self.video = Path(self.directory.name) / "white.avi"
+        writer = cv2.VideoWriter(str(self.video), cv2.VideoWriter_fourcc(*"MJPG"), 10, (320, 240))
+        for _ in range(10):
+            writer.write(np.full((240, 320, 3), 255, np.uint8))
+        writer.release()
+        config = copy.deepcopy(CONFIG)
+        config["storage"] = {"dir": self.directory.name}
+        config["drone"]["enabled"] = False
+        masked = copy.deepcopy(config["cameras"][0])
+        masked.update(id="cam_masked", name="Masked", source={"type": "file", "path": str(self.video)},
+                      privacy_masks=[[[0.0, 0.0], [0.5, 0.0], [0.5, 1.0], [0.0, 1.0]]])
+        config["cameras"].append(masked)
+        self.service = SentinelService(config, start_cameras=False)
+        self.client = TestClient(create_app(self.service, api_token="t"))
+        self.client.headers.update({"Authorization": "Bearer t"})
+
+    def tearDown(self):
+        self.service.stop()
+        self.directory.cleanup()
+
+    def halves(self, result):
+        image = cv2.imdecode(np.frombuffer(__import__("base64").b64decode(result["snapshot_jpeg_b64"]), np.uint8), cv2.IMREAD_GRAYSCALE)
+        return float(image[:, :150].mean()), float(image[:, 170:].mean())
+
+    def test_saved_camera_retest_and_edit_previews_are_masked(self):
+        for body in ({"camera_id": "cam_masked"}, {"camera_id": "cam_masked", "source": {"type": "file", "path": str(self.video)}}):
+            with self.subTest(body=list(body)):
+                result = self.client.post("/api/v1/onboarding/test", json=body).json()
+                self.assertTrue(result["ok"], result)
+                left, right = self.halves(result)
+                self.assertLess(left, 10, "the masked half is black in the returned bytes")
+                self.assertGreater(right, 240)
+                self.assertEqual(result["privacy_masks_applied"], 1)
+        fresh = self.client.post("/api/v1/onboarding/test", json={"source": {"type": "file", "path": str(self.video)}}).json()
+        self.assertGreater(self.halves(fresh)[0], 240, "a new camera has no masks yet (they are drawn on this preview)")
+
+    def test_preview_is_withheld_when_masking_fails(self):
+        from unittest import mock
+
+        with mock.patch("sentinel.vision.apply_privacy_masks", side_effect=RuntimeError("mask failure")):
+            result = self.client.post("/api/v1/onboarding/test", json={"camera_id": "cam_masked"}).json()
+        self.assertEqual(result["snapshot_jpeg_b64"], "")
+        self.assertIn("Preview withheld", " ".join(result["diagnostics"]))
 
 
 if __name__ == "__main__":

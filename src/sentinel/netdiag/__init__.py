@@ -6,11 +6,11 @@ change; it never changes router, firewall, computer or device settings."""
 
 from . import guidance
 from .diagnose import analyze_network, analyze_target, discover_devices, troubleshoot
-from .model import Finding, NetworkSnapshot, TargetRefused, check_target, route_for
+from .model import CheckedUrl, Finding, NetworkSnapshot, TargetRefused, check_target, check_url, route_for
 from .probes import NetworkBackend, SystemNetwork
 from .simulated import SimulatedNetwork
 
 __all__ = [
     "Finding", "NetworkBackend", "guidance", "NetworkSnapshot", "SimulatedNetwork", "SystemNetwork", "TargetRefused",
-    "analyze_network", "analyze_target", "check_target", "discover_devices", "route_for", "troubleshoot",
+    "CheckedUrl", "analyze_network", "analyze_target", "check_target", "check_url", "discover_devices", "route_for", "troubleshoot",
 ]

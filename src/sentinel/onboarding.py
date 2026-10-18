@@ -34,7 +34,10 @@ ADVICE = {
     "no_frames": "The stream opened but delivered no images. The codec may be unsupported (for example H.265 without decoder support).",
     "timeout": "The connection test timed out.",
     "device_unavailable": "The capture device could not be opened. It may be in use by another program or unplugged.",
+    "target_refused": "Sentinel only tests cameras on your own local network.",
+    "redirect_refused": "The camera answered with a redirect to another address; Sentinel does not follow redirects during a test.",
 }
+NETWORK_SCHEMES = {"rtsp": ("rtsp", "rtsps"), "http": ("http", "https")}
 
 
 # ---- RTSP-level probe --------------------------------------------------------
@@ -195,15 +198,28 @@ def measure_stream(target: Any, *, frames: int = 15, max_seconds: float = 6.0, *
     }
 
 
-def test_source(source: dict[str, Any], secrets: SecretLookup | None = None, *, timeout: float = 20.0) -> dict[str, Any]:
+def test_source(source: dict[str, Any], secrets: SecretLookup | None = None, *, timeout: float = 20.0,
+                privacy_masks: list[list[list[float]]] | None = None) -> dict[str, Any]:
     """Full connection test for the wizard. Tests main and sub streams when the
     camera has both, recommends the stream for AI processing, and returns one
-    preview frame. Always returns within `timeout` seconds."""
+    preview frame. Always returns within `timeout` seconds.
+
+    Network sources must pass the local-target policy (scheme, resolved private
+    address, pinned for the test); file sources must be files on this computer.
+    With `privacy_masks` (a saved camera), the preview is masked like the live
+    pipeline, or withheld if masking fails: an unmasked frame is never returned."""
+    from .netdiag.model import TargetRefused
+
     result: dict[str, Any] = {}
 
     def work() -> None:
         try:
-            result.update(_test(source, secrets))
+            outcome = _test(source, secrets)
+            if privacy_masks:
+                _mask_preview(outcome, privacy_masks)
+            result.update(outcome)
+        except TargetRefused as error:
+            result.update(_result("target_refused", str(error)) | {"streams": {}, "snapshot_jpeg_b64": ""})
         except KeyError as error:  # missing credential
             result.update(_result("auth_required", scrub(str(error))))
         except Exception as error:  # report, never raise, from a diagnostics endpoint
@@ -223,14 +239,16 @@ def _test(source: dict[str, Any], secrets: SecretLookup | None) -> dict[str, Any
         stream = measure_stream(int(source.get("index", 0)), backend=source.get("backend", "auto"), resolution=source.get("resolution"))
         return _summary({"main": stream}, "main")
     if kind == "file":
-        return _summary({"main": measure_stream(source["path"], hw_decode=source.get("hw_decode", "auto"))}, "main")
+        return _summary({"main": measure_stream(_local_file(source["path"]), hw_decode=source.get("hw_decode", "auto"))}, "main")
     if kind == "simulated":
         return _summary({"main": _result("ok") | {"resolution": [640, 360], "simulated": True}}, "main")
+    if kind not in NETWORK_SCHEMES:
+        raise ValueError(f"unsupported source type {kind!r}")
     if kind == "http" and source.get("mode") == "snapshot":
-        return _summary({"main": _test_snapshot(build_url(source, "main", secrets))}, "main")
+        return _summary({"main": _test_snapshot(_guarded(build_url(source, "main", secrets), kind))}, "main")
     streams: dict[str, Any] = {}
     for which in (["main", "sub"] if has_substream(source) else ["main"]):
-        url = build_url(source, which, secrets)
+        url = _guarded(build_url(source, which, secrets), kind)
         probe = probe_rtsp(url) if kind == "rtsp" else _result("ok")
         if probe["ok"]:
             measured = measure_stream(url, hw_decode=source.get("hw_decode", "auto"))
@@ -245,17 +263,66 @@ def _test(source: dict[str, Any], secrets: SecretLookup | None) -> dict[str, Any
     return _summary(streams, preferred)
 
 
+def _guarded(url: str, kind: str) -> str:
+    """The local-target policy for a test URL; returns it with the checked address pinned
+    in place of the host name, so the test connects where the check looked."""
+    from .netdiag.model import check_url
+
+    return check_url(url, NETWORK_SCHEMES[kind]).url
+
+
+def _local_file(path: str) -> str:
+    """A file source is a file on this computer: never a URL or a network share (which
+    would send the Windows sign-in to another machine)."""
+    from .netdiag.model import TargetRefused
+
+    text = str(path or "")
+    if "://" in text or text.startswith(("\\\\", "//")) or re.match(r"^[a-z][a-z0-9+.\-]+:(?![\\/])", text, re.I):
+        raise TargetRefused("A video file must be a file on this computer, not a web address or a network share.")
+    return text
+
+
+def _mask_preview(result: dict[str, Any], masks: list[list[list[float]]]) -> None:
+    """Black out the camera's privacy masks on the preview, as the live pipeline does.
+    Fails closed: if the frame cannot be masked, no frame is returned."""
+    encoded = result.get("snapshot_jpeg_b64")
+    if not encoded:
+        return
+    try:
+        import cv2
+        import numpy as np
+
+        from .vision import apply_privacy_masks
+
+        image = cv2.imdecode(np.frombuffer(base64.b64decode(encoded), np.uint8), cv2.IMREAD_COLOR)
+        if image is None:
+            raise ValueError("preview could not be decoded")
+        ok, jpeg = cv2.imencode(".jpg", apply_privacy_masks(image, masks), [cv2.IMWRITE_JPEG_QUALITY, 80])
+        if not ok:
+            raise ValueError("preview could not be encoded")
+        result["snapshot_jpeg_b64"] = base64.b64encode(jpeg.tobytes()).decode("ascii")
+        result["privacy_masks_applied"] = len(masks)
+    except Exception:
+        result["snapshot_jpeg_b64"] = ""
+        result["privacy_masks_applied"] = 0
+        result.setdefault("diagnostics", []).append("Preview withheld: the camera's privacy masks could not be applied to it.")
+
+
 def _test_snapshot(url: str) -> dict[str, Any]:
     import cv2
     import numpy as np
 
-    opener, plain_url = snapshot_opener(url)
+    opener, plain_url = snapshot_opener(url, follow_redirects=False)
     try:
         with opener.open(plain_url, timeout=6) as response:
             data = response.read()
     except Exception as error:
         text = str(error)
-        kind = "auth_failed" if "401" in text else "not_found" if "404" in text else "unreachable"
+        code = getattr(error, "code", None)
+        if hasattr(error, "close"):
+            error.close()
+        kind = ("redirect_refused" if isinstance(code, int) and 300 <= code < 400 else "auth_failed" if "401" in text
+                else "not_found" if "404" in text else "unreachable")
         return _result(kind)
     image = cv2.imdecode(np.frombuffer(data, np.uint8), cv2.IMREAD_COLOR)
     if image is None:
@@ -263,17 +330,23 @@ def _test_snapshot(url: str) -> dict[str, Any]:
     return _result("ok") | {"resolution": [int(image.shape[1]), int(image.shape[0])], "codec": "JPEG", "snapshot_jpeg": data}
 
 
-def snapshot_opener(url: str):
-    """(urllib opener with Basic+Digest auth, URL without credentials)."""
+def snapshot_opener(url: str, follow_redirects: bool = True):
+    """(urllib opener with Basic+Digest auth, URL without credentials). Connection tests
+    pass follow_redirects=False: a redirect could lead outside the checked address."""
     import urllib.request
 
+    class NoRedirect(urllib.request.HTTPRedirectHandler):
+        def redirect_request(self, *args, **kwargs):
+            return None  # urllib then raises the 3xx as an HTTPError
+
+    extra = [] if follow_redirects else [NoRedirect()]
     parts = urlsplit(url)
     if not parts.username:
-        return urllib.request.build_opener(), url
+        return urllib.request.build_opener(*extra), url
     bare = parts._replace(netloc=(parts.hostname or "") + (f":{parts.port}" if parts.port else "")).geturl()
     manager = urllib.request.HTTPPasswordMgrWithDefaultRealm()
     manager.add_password(None, bare, unquote(parts.username), unquote(parts.password or ""))
-    return urllib.request.build_opener(urllib.request.HTTPBasicAuthHandler(manager), urllib.request.HTTPDigestAuthHandler(manager)), bare
+    return urllib.request.build_opener(urllib.request.HTTPBasicAuthHandler(manager), urllib.request.HTTPDigestAuthHandler(manager), *extra), bare
 
 
 def _summary(streams: dict[str, Any], preferred: str) -> dict[str, Any]:

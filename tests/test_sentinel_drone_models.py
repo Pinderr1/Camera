@@ -412,7 +412,7 @@ class LiteServiceTests(unittest.TestCase):
         service = SentinelService(config, start_cameras=False)
         service.start()
         self.addCleanup(service.stop)
-        return service, TestClient(create_app(service, api_token=None))
+        return service, TestClient(create_app(service, api_token=None), base_url="http://127.0.0.1")
 
     def test_registration_comparison_inspection_and_diagnosis(self):
         target = DRONE_FIRST["drone"]["inspection_points"][0]["map"]  # back fence, near the drone's home

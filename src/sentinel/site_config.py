@@ -14,6 +14,7 @@ from __future__ import annotations
 
 import copy
 import json
+import os
 import re
 import threading
 import time
@@ -62,33 +63,50 @@ class SiteConfigManager:
         """The managed copy wins over the file the service was started with. A
         damaged managed copy is moved to `recovery/` and the newest valid copy
         from `config_history/` is used instead (or the start config); the
-        private `_config_recovery` key tells the service what happened."""
+        private `_config_recovery` key tells the service what happened. A
+        missing managed copy while saved versions exist (a save interrupted by
+        an older version, or a deleted file) is recovered the same way, never
+        silently replaced by the start config. A managed copy that exists but
+        cannot be read (locked, permissions) stops the start instead."""
         storage_dir = Path(storage_dir)
         managed = storage_dir / "site.json"
         private = {key: value for key, value in config.items() if key.startswith("_")}
+        history = sorted((storage_dir / "config_history").glob("site.*.json"), key=_history_order, reverse=True)
+        leftover = managed.with_suffix(".tmp")
         if not managed.exists():
-            return config
-        try:
-            loaded = json.loads(managed.read_text(encoding="utf-8"))
-            validate_config(loaded)
-            return loaded | private
-        except (OSError, ValueError) as error:  # JSONDecodeError and ConfigValidationError are ValueErrors
-            problem = str(error).splitlines()[0][:200]
-        recovery = storage_dir / "recovery"
-        recovery.mkdir(parents=True, exist_ok=True)
-        quarantined = recovery / f"site.{int(time.time() * 1000)}.damaged.json"
-        managed.replace(quarantined)
-        for candidate in sorted((storage_dir / "config_history").glob("site.*.json"), reverse=True):
+            if not history:
+                if leftover.exists():  # the very first save was interrupted: nothing was confirmed to anyone
+                    _quarantine(storage_dir, leftover, "interrupted")
+                return config
+            problem = "site.json was missing although saved versions exist"
+            quarantined = _quarantine(storage_dir, leftover, "interrupted") if leftover.exists() else ""
+        else:
             try:
-                loaded = json.loads(candidate.read_text(encoding="utf-8"))
+                text = _read_text(managed)
+            except OSError as error:
+                raise RuntimeError(f"cannot read {managed} ({error}); refusing to start with older settings") from None
+            try:
+                loaded = json.loads(text)
+                validate_config(loaded)
+                if leftover.exists():  # a save stopped before its rename: site.json is still the last good version
+                    _quarantine(storage_dir, leftover, "interrupted")
+                return loaded | private
+            except ValueError as error:  # JSONDecodeError and ConfigValidationError are ValueErrors
+                problem = str(error).splitlines()[0][:200]
+            quarantined = _quarantine(storage_dir, managed, "damaged")
+        for candidate in history:
+            try:
+                loaded = json.loads(_read_text(candidate))
                 validate_config(loaded)
             except (OSError, ValueError):
                 continue
-            temporary = managed.with_suffix(".tmp")
-            temporary.write_text(json.dumps(loaded, indent=1), encoding="utf-8")
-            temporary.replace(managed)
-            return loaded | private | {"_config_recovery": {"problem": problem, "restored_from": candidate.name, "quarantined": quarantined.name}}
-        return config | {"_config_recovery": {"problem": problem, "restored_from": "", "quarantined": quarantined.name}}
+            report = {"problem": problem, "restored_from": candidate.name, "quarantined": quarantined}
+            try:
+                _write_atomic(managed, json.dumps(loaded, indent=1))
+            except OSError as error:  # e.g. a full disk: run on the recovered settings (the history copy stays) and say so
+                report["write_error"] = str(error)[:200]
+            return loaded | private | {"_config_recovery": report}
+        return config | {"_config_recovery": {"problem": problem, "restored_from": "", "quarantined": quarantined}}
 
     def subscribe(self, listener: Callable[[dict[str, Any]], None]) -> None:
         self._listeners.append(listener)
@@ -557,6 +575,31 @@ class SiteConfigManager:
 
     # ---- commit --------------------------------------------------------------
 
+    def _persist(self, config: dict[str, Any]) -> None:
+        """Never a moment without a valid site.json: the new version is written and
+        flushed to a temporary file, the current one is copied into history, and only
+        then does the temporary file replace it (one atomic rename)."""
+        self.storage_dir.mkdir(parents=True, exist_ok=True)
+        history = self.storage_dir / "config_history"
+        temporary = self.managed_path.with_suffix(".tmp")
+        try:
+            _write_file(temporary, json.dumps(config, indent=1))
+            if self.managed_path.exists():
+                history.mkdir(exist_ok=True)
+                stamp = int(time.time() * 1000)
+                while (history / f"site.{stamp}.json").exists():
+                    stamp += 1
+                _write_file(history / f"site.{stamp}.json", _read_text(self.managed_path))
+            os.replace(temporary, self.managed_path)
+        except BaseException:
+            temporary.unlink(missing_ok=True)
+            raise
+        try:
+            for old in sorted(history.glob("site.*.json"), key=_history_order)[:-BACKUPS]:
+                old.unlink()
+        except OSError:
+            pass  # pruning is housekeeping; the save itself succeeded
+
     def _commit(self, config: dict[str, Any], actor: str, summary: str, before_save=None, after_save=None) -> None:
         try:
             validate_config(config)
@@ -564,22 +607,64 @@ class SiteConfigManager:
             raise SiteConfigError(str(error)) from None
         if before_save:
             before_save()
-        self.storage_dir.mkdir(parents=True, exist_ok=True)
-        history = self.storage_dir / "config_history"
-        if self.managed_path.exists():
-            history.mkdir(exist_ok=True)
-            self.managed_path.replace(history / f"site.{int(time.time() * 1000)}.json")
-            for old in sorted(history.glob("site.*.json"))[:-BACKUPS]:
-                old.unlink()
-        temporary = self.managed_path.with_suffix(".tmp")
-        temporary.write_text(json.dumps(config, indent=1), encoding="utf-8")
-        temporary.replace(self.managed_path)
+        try:
+            self._persist(config)
+        except OSError as error:  # full disk, permissions, a held file: site.json and the running config are unchanged
+            raise SiteConfigError(f"could not save the configuration ({type(error).__name__}: {error}); nothing was changed") from None
         self._config = config
         if after_save:
             after_save()
         snapshot = self.config
         for listener in self._listeners:
             listener(snapshot | {"_change": {"actor": actor, "summary": summary}})
+
+
+def _history_order(path: Path) -> int:
+    try:
+        return int(path.name.split(".")[1])
+    except (IndexError, ValueError):
+        return 0
+
+
+def _read_text(path: Path, attempts: int = 3) -> str:
+    """Read, retrying briefly: antivirus and backup tools hold files open for a moment on Windows."""
+    for attempt in range(attempts):
+        try:
+            return path.read_text(encoding="utf-8")
+        except PermissionError:
+            if attempt == attempts - 1:
+                raise
+            time.sleep(0.2)
+    raise OSError(f"cannot read {path}")
+
+
+def _write_file(path: Path, text: str) -> None:
+    with open(path, "w", encoding="utf-8") as handle:
+        handle.write(text)
+        handle.flush()
+        os.fsync(handle.fileno())
+
+
+def _write_atomic(path: Path, text: str) -> None:
+    temporary = path.with_suffix(".tmp")
+    try:
+        _write_file(temporary, text)
+        os.replace(temporary, path)
+    except BaseException:
+        temporary.unlink(missing_ok=True)
+        raise
+
+
+def _quarantine(storage_dir: Path, path: Path, reason: str) -> str:
+    """Move a file aside into recovery/ (evidence is never deleted). Returns its new name."""
+    recovery = storage_dir / "recovery"
+    recovery.mkdir(parents=True, exist_ok=True)
+    stamp = int(time.time() * 1000)
+    while (recovery / f"site.{stamp}.{reason}.json").exists():
+        stamp += 1
+    target = recovery / f"site.{stamp}.{reason}.json"
+    path.replace(target)
+    return target.name
 
 
 def _clean_source(source: dict[str, Any]) -> dict[str, Any]:

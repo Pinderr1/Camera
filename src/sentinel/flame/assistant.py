@@ -145,15 +145,20 @@ def register_tools(toolbox: Any, add: Callable[..., Any], string: Callable[..., 
 
     @add("propose_field", "propose", "Propose saving a field for burn monitoring from its corners in order around the field ([lat, lon] pairs the "
          "customer gave, read from a map app or marked with the drone's GPS). For drawing on the map instead, use show_screen with target flame.",
-         {"name": string("Field name"), "corners": {"type": "array", "items": {"type": "array", "items": {"type": "number"}},
-                                                     "description": "Corners [[lat, lon], ...] in order"},
+         {"name": string("Field name"), "corners": {"type": "array", "items": {"anyOf": [{"type": "array", "items": {"type": "number"}},
+                                                                                         {"type": "string"}]},
+                                                     "description": "Corners in order: [lat, lon] pairs, or location placeholders like [geo-1] exactly as given"},
           "watch_strip_m": number("Width of the strip outside the boundary to watch for heat (default 100)"),
           "fireguard_m": number("Width of the fireguard inside the boundary (default 0)"), "crop": string("Crop residue, e.g. wheat stubble")},
          ["name", "corners"])
     def propose_field(args, turn):
         from .fields import FieldError, clean_field
 
-        payload = {"name": untrusted(args["name"], 60), "boundary": args["corners"], "crop": untrusted(args.get("crop") or "", 40)}
+        try:  # an external AI only ever saw [geo-N] placeholders for the corners the customer typed
+            corners = [turn.aliases.resolve_point(corner) for corner in args["corners"]]
+        except ValueError as error:
+            raise ToolError(str(error)) from None
+        payload = {"name": untrusted(args["name"], 60), "boundary": corners, "crop": untrusted(args.get("crop") or "", 40)}
         for key, source in (("watch_buffer_m", "watch_strip_m"), ("fireguard_m", "fireguard_m")):
             if args.get(source) is not None:
                 payload[key] = args[source]

@@ -75,7 +75,7 @@ class DroneConfigLockOrderTests(unittest.TestCase):
 
         def read_api():
             try:
-                with TestClient(create_app(self.service, api_token=None)) as client:
+                with TestClient(create_app(self.service, api_token=None), base_url="http://127.0.0.1") as client:
                     while not stop.is_set():
                         for path in ("/api/v1/drone", "/api/v1/drone/journey", "/api/v1/devices"):
                             response = client.get(path)

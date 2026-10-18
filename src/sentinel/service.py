@@ -11,7 +11,7 @@ from typing import Any, Callable
 
 from . import backup
 from .config import cameras, resolve_env
-from .daemon import RunState, downtime
+from .daemon import InstanceBusy, RunState, acquire_instance, downtime, release_instance
 from .devices import SimulatedSensors
 from .drone import build_drone_fleet
 from .drone.pairing import CompanionRegistry
@@ -75,6 +75,19 @@ class SentinelService:
         """`config` may still contain ${ENV} placeholders; they are resolved for
         the running pipeline but never written back by the setup editor."""
         self.storage_dir = Path(config.get("storage", {}).get("dir", "data/sentinel"))
+        # Own the storage folder before anything reads, repairs or restores the config or the database.
+        acquire_instance(self.storage_dir)
+        try:
+            self._assemble(config, start_cameras, disk_usage, worker_factory)
+        except BaseException:
+            release_instance(self.storage_dir)
+            raise
+
+    def _assemble(self, config: dict[str, Any], start_cameras: bool, disk_usage: Callable[[Path], Any],
+                  worker_factory: Callable[[dict[str, Any], SentinelRuntime], Any]) -> None:
+        other = RunState(self.storage_dir).other_instance()  # an older Sentinel without the lock file
+        if other:
+            raise InstanceBusy(f"another Sentinel process (pid {other['pid']}) is already using {self.storage_dir}")
         raw = SiteConfigManager.load_effective(config, self.storage_dir)
         self.config_recovery = raw.pop("_config_recovery", None)
         config = resolve_env(raw)
@@ -133,6 +146,7 @@ class SentinelService:
         self._config_lock = threading.Lock()
         self._backup_lock = threading.Lock()
         self._stop = threading.Event()
+        self._released = False
         self._threads: list[threading.Thread] = []
 
     @property
@@ -177,6 +191,9 @@ class SentinelService:
         self.runtime.health.close_all(int(time.time() * 1000), "service stopped")
         self.runtime.close()
         self.runstate.end()
+        if not self._released:
+            self._released = True
+            release_instance(self.storage_dir)
 
     def apply_config(self, raw: dict[str, Any]) -> None:
         """Called by the setup editor after a validated save: update rules and
@@ -657,8 +674,11 @@ class SentinelService:
                                     lines + ["Monitoring is running."], "low" if staged else "medium", now_ms, "database", ())
         if self.config_recovery:
             report = self.config_recovery
-            summary = ("Site configuration was damaged; the last good version was restored" if report["restored_from"]
-                       else "Site configuration was damaged and no saved version was usable; the start configuration is in use")
+            what = "was missing" if "missing" in report.get("problem", "") else "was damaged"
+            summary = (f"Site configuration {what}; the last good version was restored" if report["restored_from"]
+                       else f"Site configuration {what} and no saved version was usable; the start configuration is in use")
+            if report.get("write_error"):
+                summary += " (it could not be written back to disk yet, so check free space)"
             runtime.store.audit("system", "config_recovered", report)
             runtime._health_event("", "system_health", "medium", summary, now_ms)
             runtime.health.announce("Sentinel repaired its configuration", [summary + ". Check the Setup tab."], "medium", now_ms, "config", ())

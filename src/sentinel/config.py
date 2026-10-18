@@ -259,6 +259,17 @@ def validate_config(config: dict[str, Any]) -> None:
     validate_brain(config, errors)
     _validate_drone_and_channels(config, errors)
 
+    api = config.get("api", {})
+    if not isinstance(api, dict):
+        errors.append("api must be an object")
+        api = {}
+    hosts = api.get("allowed_hosts", [])
+    if not isinstance(hosts, list) or not all(isinstance(h, str) and re.fullmatch(r"\[?[A-Za-z0-9.:\-]{1,253}\]?", h) for h in hosts):
+        errors.append("api.allowed_hosts must list host names or addresses (no scheme, port or path), e.g. sentinel.home.arpa")
+    origins = api.get("allowed_origins", [])
+    if not isinstance(origins, list) or not all(isinstance(o, str) and re.fullmatch(r"https?://[A-Za-z0-9.\-\[\]:]{1,260}", o) for o in origins):
+        errors.append("api.allowed_origins must list origins like https://sentinel.example.net (scheme, host and optional port only)")
+
     defaults = config.get("settings_defaults", {})
     if defaults.get("arm_mode", "home") not in ARM_MODES:
         errors.append("settings_defaults.arm_mode is invalid")

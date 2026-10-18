@@ -51,7 +51,16 @@ def serve(args: argparse.Namespace) -> None:
     if not args.supervised:
         daemon.clear_stop(storage_dir)
 
-    service = SentinelService(config, start_cameras=not args.no_cameras)
+    from .backup import StorageUnavailable
+
+    try:
+        service = SentinelService(config, start_cameras=not args.no_cameras)
+    except daemon.InstanceBusy as error:  # another process owns the storage folder: restarting will not help
+        log.error("%s", error)
+        sys.exit(daemon.EXIT_CONFIG)
+    except StorageUnavailable as error:  # locked, full or unreadable: nothing was changed; a later start may succeed
+        log.error("%s", error)
+        sys.exit(1)
     if args.simulate_network:
         from .netdiag import SimulatedNetwork
 
@@ -205,7 +214,14 @@ def backup_command(args: argparse.Namespace) -> None:
             raise SystemExit(f"Sentinel is running (pid {running['pid']}). Stop it first (python -m sentinel service stop), "
                              "or restore from the dashboard (System tab), which stages the database for the next start.")
         path = Path(args.name) if Path(args.name).is_file() else backup.resolve_backup(storage_dir, args.name)
-        result = backup.restore_backup(path, storage_dir, parts=tuple(args.parts.split(",")))
+        try:
+            daemon.acquire_instance(storage_dir)  # never replace files under a running Sentinel
+        except daemon.InstanceBusy as error:
+            raise SystemExit(f"{error}. Stop it first (python -m sentinel service stop), or restore from the dashboard.") from None
+        try:
+            result = backup.restore_backup(path, storage_dir, parts=tuple(args.parts.split(",")))
+        finally:
+            daemon.release_instance(storage_dir)
         print(f"Restored {', '.join(result['restored']) or 'nothing'} from {result['backup']}."
               + (f" The previous state was saved as {result['safety_backup']}." if result["safety_backup"] else ""))
 

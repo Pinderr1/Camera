@@ -11,6 +11,7 @@ import socket
 import time
 from dataclasses import asdict, dataclass, field
 from typing import Any
+from urllib.parse import urlsplit
 
 # Adapter names/descriptions that identify VPN and virtual interfaces. Checked in
 # this order: a "TAP-Windows" adapter is a VPN, a "Hyper-V" one is virtual.
@@ -165,9 +166,11 @@ class TargetRefused(ValueError):
 _HOST = re.compile(r"^[A-Za-z0-9.\-]{1,253}$")
 
 
-def check_target(host: str, resolve=socket.gethostbyname) -> str:
+def check_target(host: str, resolve=None) -> str:
     """Sentinel only probes devices on local or private networks, one address at a time.
-    Public internet addresses are refused, whoever asks."""
+    Public internet addresses are refused, whoever asks. Returns the checked IPv4
+    address: callers connect to it, never to the name again (a second lookup could
+    answer differently: DNS rebinding)."""
     host = (host or "").strip()
     if not _HOST.match(host):
         raise TargetRefused("Enter an IPv4 address (like 192.168.1.64) or a local host name.")
@@ -175,8 +178,8 @@ def check_target(host: str, resolve=socket.gethostbyname) -> str:
         address = ipaddress.ip_address(host)
     except ValueError:
         try:
-            address = ipaddress.ip_address(resolve(host))
-        except (OSError, UnicodeError):
+            address = ipaddress.ip_address((resolve or socket.gethostbyname)(host))
+        except (OSError, UnicodeError, ValueError):
             raise TargetRefused(f"The name '{host}' could not be resolved. Use the device's IP address.") from None
     if address.version != 4:
         raise TargetRefused("Only IPv4 addresses are supported.")
@@ -188,6 +191,33 @@ def check_target(host: str, resolve=socket.gethostbyname) -> str:
             "for a remote site, connect through a VPN first."
         )
     return str(address)
+
+
+@dataclass(frozen=True)
+class CheckedUrl:
+    url: str  # the same URL with the host replaced by the checked address (credentials kept)
+    host: str  # the host as written (for a Host header)
+    address: str
+    port: int | None
+    scheme: str
+
+
+def check_url(url: str, schemes: tuple[str, ...]) -> CheckedUrl:
+    """Every outbound diagnostic URL (connection tests, ONVIF requests, endpoints a device
+    reports) goes through the target policy: an allowed scheme, a host that resolves to a
+    local or private IPv4 address, and that address pinned into the URL that is used."""
+    try:
+        parts = urlsplit(str(url or "").strip())
+        port = parts.port
+    except ValueError:
+        raise TargetRefused("That address is not a valid URL.") from None
+    if parts.scheme.lower() not in schemes:
+        raise TargetRefused(f"Only {', '.join(schemes)} addresses can be tested here.")
+    host = parts.hostname or ""
+    address = check_target(host)
+    userinfo = parts.netloc.rpartition("@")[0]
+    netloc = (f"{userinfo}@" if userinfo else "") + address + (f":{port}" if port else "")
+    return CheckedUrl(parts._replace(netloc=netloc).geturl(), host, address, port, parts.scheme.lower())
 
 
 def sweep_networks(snapshot: NetworkSnapshot) -> list[ipaddress.IPv4Network]:

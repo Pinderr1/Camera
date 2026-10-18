@@ -12,7 +12,6 @@ import hashlib
 import os
 import socket
 import time
-import urllib.error
 import urllib.request
 import uuid
 import xml.etree.ElementTree as ElementTree
@@ -127,17 +126,23 @@ class OnvifClient:
         return f'<?xml version="1.0" encoding="UTF-8"?><s:Envelope xmlns:s="http://www.w3.org/2003/05/soap-envelope">{header}<s:Body>{body}</s:Body></s:Envelope>'.encode()
 
     def call(self, url: str, body: str, secure: bool = True):
-        request = urllib.request.Request(url, data=self._envelope(body, secure), headers={"Content-Type": "application/soap+xml; charset=utf-8"})
+        """One SOAP request. The URL passes the local-target policy first (also endpoints
+        the camera reported), the connection goes to the checked address, and redirects
+        are never followed, so sign-in material only reaches the device that was checked."""
+        target = _checked(url)
         try:
-            with urllib.request.urlopen(request, timeout=self.timeout) as response:
-                return ElementTree.fromstring(response.read())
-        except urllib.error.HTTPError as error:
-            text = error.read().decode("utf-8", "replace")
-            if error.code in (400, 401, 403, 500) and ("NotAuthorized" in text or "Authority" in text or error.code == 401):
-                raise OnvifError("auth_failed") from None
-            raise OnvifError(f"http_{error.code}") from None
-        except (urllib.error.URLError, OSError):
+            status, payload = _post(target, self._envelope(body, secure), self.timeout)
+        except OSError:
             raise OnvifError("unreachable") from None
+        if 300 <= status < 400:
+            raise OnvifError("redirect_refused")
+        if status >= 400:
+            text = payload.decode("utf-8", "replace")
+            if status in (400, 401, 403, 500) and ("NotAuthorized" in text or "Authority" in text or status == 401):
+                raise OnvifError("auth_failed")
+            raise OnvifError(f"http_{status}")
+        try:
+            return ElementTree.fromstring(payload)
         except ElementTree.ParseError:
             raise OnvifError("not_onvif") from None
 
@@ -169,7 +174,7 @@ class OnvifClient:
         address = _text(media, "XAddr") if media is not None else ""
         if not address:
             raise OnvifError("no_media_service")
-        return address
+        return same_device(address, self.xaddr)
 
     def profiles(self, media: str) -> list[dict[str, Any]]:
         root = self.call(media, f'<GetProfiles xmlns="{MEDIA_NS}"/>')
@@ -211,6 +216,7 @@ def choose_streams(profiles: list[dict[str, Any]]) -> tuple[dict[str, Any], dict
 def inspect(xaddr: str, username: str, password: str) -> dict[str, Any]:
     """Everything the wizard needs from one ONVIF camera. The returned stream
     entries carry host/port/path only; credentials stay with the caller."""
+    _checked(xaddr)  # refuse before anything is sent
     client = OnvifClient(xaddr, username, password)
     client.sync_clock()
     info = client.device_info()
@@ -223,13 +229,59 @@ def inspect(xaddr: str, username: str, password: str) -> dict[str, Any]:
     for which, profile in (("main", main), ("sub", sub)):
         if profile is None:
             continue
-        parts = urlsplit(client.stream_uri(media, profile["token"]))
+        parts = urlsplit(same_device(client.stream_uri(media, profile["token"]), xaddr))
         streams[which] = {
             "host": parts.hostname, "port": parts.port or 554,
             "path": parts.path + (f"?{parts.query}" if parts.query else ""),
             "profile": {key: profile[key] for key in ("name", "encoding", "width", "height", "fps")},
         }
     return {"device": info, "profiles": profiles, "streams": streams}
+
+
+class OnvifTargetRefused(OnvifError):
+    """The address is outside the local-target policy (public, unsupported scheme, unresolvable)."""
+
+
+def _checked(url: str):
+    from .netdiag.model import TargetRefused, check_url
+
+    try:
+        return check_url(url, ("http", "https"))
+    except TargetRefused as error:
+        raise OnvifTargetRefused(str(error)) from None
+
+
+def same_device(reported: str, device_url: str) -> str:
+    """An address the camera reports (media service, stream) keeps its scheme, port and
+    path but always points at the device that was inspected: a camera cannot send
+    Sentinel, or the credentials, to another machine."""
+    parts, device = urlsplit(reported), urlsplit(device_url)
+    if (parts.hostname or "").lower() == (device.hostname or "").lower():
+        return reported
+    host = device.hostname or ""
+    host = f"[{host}]" if ":" in host else host
+    netloc = (parts.netloc.rpartition("@")[0] + "@" if "@" in parts.netloc else "") + host + (f":{parts.port}" if parts.port else "")
+    return parts._replace(netloc=netloc).geturl()
+
+
+def _post(target, body: bytes, timeout: float) -> tuple[int, bytes]:
+    """POST to the checked address (http.client: no redirects followed). For HTTPS the
+    certificate is checked against the name in the URL, as before."""
+    import http.client
+
+    if target.scheme == "https":
+        connection = http.client.HTTPSConnection(target.host, target.port, timeout=timeout)
+    else:
+        connection = http.client.HTTPConnection(target.host, target.port, timeout=timeout)
+    connection._create_connection = lambda address, *args, **kwargs: socket.create_connection((target.address, address[1]), *args, **kwargs)
+    parts = urlsplit(target.url)
+    try:
+        connection.request("POST", (parts.path or "/") + (f"?{parts.query}" if parts.query else ""), body=body,
+                           headers={"Content-Type": "application/soap+xml; charset=utf-8"})
+        response = connection.getresponse()
+        return response.status, response.read()
+    finally:
+        connection.close()
 
 
 def _escape(text: str) -> str:

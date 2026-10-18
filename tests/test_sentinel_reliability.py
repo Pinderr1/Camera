@@ -397,6 +397,95 @@ class RestartAndRecoveryTests(ServiceCase):
             child.kill()
             child.wait()
 
+    # ---- F06: a busy, full or unreadable database is never treated as damage ----
+
+    def test_a_held_lock_is_waited_for_and_never_quarantines_the_database(self):
+        from sentinel import backup
+        from sentinel.store import EventStore
+
+        storage = Path(self.directory.name) / "store"
+        store = EventStore(storage / "sentinel.db")
+        store.add_event(SecurityEvent("evt_kept", "activity", "info", "cam_a", 1000, 1000, 1.0, "Person in Yard"))
+        store.close()
+        holder = sqlite3.connect(storage / "sentinel.db", isolation_level=None)  # another program holds the file
+        holder.execute("PRAGMA locking_mode=EXCLUSIVE")
+        holder.execute("BEGIN EXCLUSIVE")
+        holder.execute("CREATE TABLE IF NOT EXISTS other_program (x)")
+        try:
+            with mock.patch.object(backup, "_recover", side_effect=AssertionError("a lock is not damage")):
+                with self.assertRaisesRegex(backup.StorageUnavailable, "locked|busy"):
+                    backup.open_store(storage, busy_timeout_s=0.2, busy_attempts=2)
+            self.assertFalse((storage / "recovery").exists(), "nothing was moved aside")
+        finally:
+            holder.execute("ROLLBACK")
+            holder.close()
+        store, report = backup.open_store(storage)
+        try:
+            self.assertIsNone(report)
+            self.assertEqual([event["event_id"] for event in store.list_events()], ["evt_kept"])
+        finally:
+            store.close()
+
+    def test_full_disk_permission_and_io_errors_are_not_corruption(self):
+        from sentinel import backup
+        from sentinel.store import EventStore
+
+        storage = Path(self.directory.name) / "store"
+        EventStore(storage / "sentinel.db").close()
+        for code, text in ((13, "database or disk is full"), (3, "access permission denied"), (10, "disk I/O error"), (14, "unable to open database file")):
+            with self.subTest(text=text):
+                error = sqlite3.OperationalError(text)
+                error.sqlite_errorcode = code
+                self.assertFalse(backup.is_corruption(error))
+                with mock.patch.object(backup, "EventStore", side_effect=error), \
+                        mock.patch.object(backup, "_recover", side_effect=AssertionError("not damage")), \
+                        self.assertRaises(backup.StorageUnavailable):
+                    backup.open_store(storage, busy_attempts=1)
+        for code in (11, 26):
+            error = sqlite3.DatabaseError("database disk image is malformed")
+            error.sqlite_errorcode = code
+            self.assertTrue(backup.is_corruption(error))
+        self.assertFalse((storage / "recovery").exists())
+
+    def test_storage_is_owned_before_config_or_database_are_touched(self):
+        from sentinel import daemon
+
+        config = site_config(self.directory.name)
+        storage = Path(config["storage"]["dir"])
+        storage.mkdir(parents=True, exist_ok=True)
+        (storage / "site.json").write_text('{"site": ', encoding="utf-8")  # would be repaired by an owner
+        (storage / "sentinel.db").write_bytes(b"not a database" * 50)
+        child = subprocess.Popen([sys.executable, "-c", "import sys, time; from sentinel import daemon; daemon.acquire_instance(sys.argv[1]); "
+                                  "print('owned', flush=True); time.sleep(60)", str(storage)],
+                                 stdout=subprocess.PIPE, text=True, env={**__import__("os").environ, "PYTHONPATH": "src"})
+        try:
+            self.assertEqual(child.stdout.readline().strip(), "owned")
+            with self.assertRaises(daemon.InstanceBusy):
+                self.service(config, start_cameras=False)
+            self.assertEqual((storage / "site.json").read_text(encoding="utf-8"), '{"site": ', "the config is untouched")
+            self.assertEqual((storage / "sentinel.db").read_bytes(), b"not a database" * 50, "the database is untouched")
+            self.assertFalse((storage / "recovery").exists())
+        finally:
+            child.kill()
+            child.wait()
+            child.stdout.close()
+        second = self.service(config, start_cameras=False)  # the owner is gone (its OS lock went with it)
+        self.assertIsNotNone(second.config_recovery)
+        self.assertEqual(second.db_recovery["action"], "started_empty")
+
+    def test_a_failed_start_releases_the_storage_folder(self):
+        from sentinel import backup, daemon
+
+        config = site_config(self.directory.name)
+        with mock.patch.object(backup, "open_store", side_effect=backup.StorageUnavailable("disk is full")), \
+                self.assertRaises(backup.StorageUnavailable):
+            self.service(config, start_cameras=False)
+        self.assertFalse(daemon._instances, "the lock is released when construction fails")
+        first = self.service(config, start_cameras=False)
+        first.stop()
+        self.services.remove(first)
+        self.assertFalse(daemon._instances, "and when the service stops")
+
     def test_corrupt_database_is_restored_from_the_latest_backup(self):
         config = site_config(self.directory.name)
         first = self.service(config, start_cameras=False)

@@ -3,6 +3,7 @@ from __future__ import annotations
 import dataclasses
 import json
 import logging
+import sqlite3
 import threading
 import time
 from pathlib import Path
@@ -370,6 +371,13 @@ class SentinelRuntime:
         removed["events_scrubbed"] = self.store.scrub_identity(member_id)
         if self.brain is not None:
             removed["brain"] = self.brain.forget_member(member_id)
+        else:  # assessments kept from when the brain was on still name the member
+            from .brain.memory import scrub_member_records
+
+            try:
+                removed["brain"] = {"assessments_scrubbed": scrub_member_records(self.store, member_id)}
+            except sqlite3.Error as error:
+                removed["brain"] = {"assessments_scrubbed": None, "scrub_pending": f"retried when the brain starts ({error})"}
         self.store.audit(actor, "identity_member_removed", {"member_id": member_id, "templates_deleted": removed["templates_deleted"],
                                                              "events_scrubbed": removed["events_scrubbed"]})
         return removed
