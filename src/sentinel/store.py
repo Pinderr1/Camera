@@ -148,6 +148,15 @@ CREATE TABLE IF NOT EXISTS burn_observations (
     body TEXT NOT NULL
 );
 CREATE INDEX IF NOT EXISTS burn_observations_operation ON burn_observations (operation_id, recorded_ms);
+CREATE TABLE IF NOT EXISTS brain_records (
+    record_id TEXT PRIMARY KEY,
+    kind TEXT NOT NULL,
+    ref_id TEXT NOT NULL,
+    created_ms INTEGER NOT NULL,
+    body TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS brain_records_kind ON brain_records (kind, created_ms);
+CREATE INDEX IF NOT EXISTS brain_records_ref ON brain_records (kind, ref_id);
 """
 VISIT_COLUMNS = ("visit_id", "site_track_id", "label", "kind", "camera_id", "zone_id", "zone_type", "start_ms", "end_ms", "dwell_s", "arrived")
 # Incidents whose media and rows outlive normal retention (until `protected_media` days).
@@ -635,6 +644,48 @@ class EventStore:
         """Oldest first: an operation's log reads in order."""
         rows = self._select("burn_observations", "recorded_ms", (("operation_id", operation_id), ("kind", kind)), limit)
         return list(reversed(rows))
+
+    # ---- Sentinel Brain memory (brain/) ------------------------------------------------
+    # One table for every brain memory layer (assessments, questions, messages,
+    # expected visits, feedback, routine baselines, preferences, paired devices), so
+    # backups, salvage and recovery cover it like the rest of the history.
+
+    def put_brain_record(self, record_id: str, kind: str, ref_id: str, created_ms: int, body: dict[str, Any]) -> bool:
+        return self._write("INSERT OR REPLACE INTO brain_records VALUES (?,?,?,?,?)",
+                           (record_id, kind, ref_id or "", int(created_ms), json.dumps(body)))
+
+    def get_brain_record(self, record_id: str) -> dict[str, Any] | None:
+        with self._lock:
+            row = self._db.execute("SELECT body FROM brain_records WHERE record_id = ?", (record_id,)).fetchone()
+        return json.loads(row["body"]) if row else None
+
+    def list_brain_records(self, kind: str, *, ref_id: str | None = None, since_ms: int | None = None,
+                           until_ms: int | None = None, limit: int = 200) -> list[dict[str, Any]]:
+        """Newest first."""
+        clauses, params = ["kind = ?"], [kind]
+        for clause, value in (("ref_id = ?", ref_id), ("created_ms >= ?", since_ms), ("created_ms <= ?", until_ms)):
+            if value is not None:
+                clauses.append(clause)
+                params.append(value)
+        with self._lock:
+            rows = self._db.execute(f"SELECT body FROM brain_records WHERE {' AND '.join(clauses)} ORDER BY created_ms DESC LIMIT ?",
+                                    (*params, max(1, min(limit, 5000)))).fetchall()
+        return [json.loads(row["body"]) for row in rows]
+
+    def delete_brain_records(self, kind: str, *, record_id: str | None = None, before_ms: int | None = None) -> int:
+        clauses, params = ["kind = ?"], [kind]
+        if record_id is not None:
+            clauses.append("record_id = ?")
+            params.append(record_id)
+        if before_ms is not None:
+            clauses.append("created_ms < ?")
+            params.append(before_ms)
+        try:
+            with self._lock, self._db:
+                return self._db.execute(f"DELETE FROM brain_records WHERE {' AND '.join(clauses)}", params).rowcount
+        except sqlite3.Error as error:
+            log.error("brain memory delete failed: %s", error)
+            return 0
 
     def _select(self, table: str, order: str, filters: tuple[tuple[str, Any], ...], limit: int) -> list[dict[str, Any]]:
         clauses, params = [], []

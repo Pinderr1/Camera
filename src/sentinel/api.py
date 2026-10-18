@@ -1122,6 +1122,10 @@ def create_app(service: SentinelService, *, api_token: str | None) -> FastAPI:
 
     add_lab_routes(app, service, require_auth)
 
+    from .brain.routes import add_routes as add_brain_routes  # Sentinel Brain (optional): /api/v1/brain
+
+    add_brain_routes(app, service, require_auth)
+
     if WEB_DIR.exists():
         app.mount("/static", StaticFiles(directory=WEB_DIR), name="static")
 

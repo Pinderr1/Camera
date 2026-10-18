@@ -187,6 +187,32 @@ Optional, off by default. Responses never contain face templates, face crops or 
 
 `GET /api/v1/state` includes `identity` (`enabled`, `subjects`, `worker`). Events of type `identity` (info) record status changes of a subject; person events carry `details.identity` while recognition is on. `zone_approach` events describe a subject moving toward an area. Drone status includes `person_standoff` (`standoff_m`, `people_reported[]`); routes include `station` (the hover point) and `person_standoff`; new route problems `no_inspection_point_clear_of_people`, `route_passes_near_people`; `goto` can be refused with `target_near_person`; safety state `person_too_close`.
 
+## Sentinel Brain
+
+Optional, off by default (`brain.enabled`). While it is off, `GET /api/v1/brain` returns `{"enabled": false}` and every other route returns 409. Assessments are advisory: no route here changes alerts, rules, the site config, devices or household membership. See [brain.md](brain.md).
+
+| Method | Path | Body / notes |
+| --- | --- | --- |
+| GET | `/api/v1/brain` | `enabled`, `state`/`detail` (health), `processed`, `dropped`, `errors`, `queue`, `routine_baselines`, `days_observed`, `paired_devices`, `preferences`, `topics`, `layers` |
+| GET | `/api/v1/brain/assessments` | `?since_ms&until_ms&classification&zone_id&q&limit`: assessments, newest first. Each has `incident_id`, `classification`, `level`, `summary`, `observed[]`, `context[]` (`basis`, `text`), `reasons[]`, `confidence` (`detection`, `cross_camera_link`, `routine_basis`, `calibrated: false`), `recommended_action`, `recommended_text`, `subjects`, `zones`, `rule_ids`, `peak_rule_severity`, `expected_visit_id`, `identities` (per site track: `status`, `member_id`, `confidence`, `evidence`, `caveats`, `grants: "none"`), `alert`, `question_id`, `owner_correction`, `inspection`, `revision` |
+| GET | `/api/v1/brain/incidents/{id}` | `incident`, `events`, `assessment`, `questions`, `conversation`, `feedback`, `expected_visits` |
+| GET | `/api/v1/brain/incidents/{id}/context` | compact context for a conversational client, with `guardrails` |
+| POST | `/api/v1/brain/incidents/{id}/feedback` | `{"label": "expected_activity\|false_alarm\|real_concern\|unclear\|not_expected\|wrong_classification", "corrected_classification", "note"}`; the first four also set the incident outcome |
+| GET | `/api/v1/brain/questions` | `?status=open\|answered\|expired`. Each question has `question_id`, `kind` (`visit_expected`), `incident_id`, `text`, `quick_replies[]` (`id`, `label`), `created_ms`, `deliver_after_ms`, `expires_ms`, `status`, `about`, `answer` |
+| POST | `/api/v1/brain/questions/{id}/answer` | `{"reply_id"}` or `{"text"}`; returns `understood`, `reply_id`, `acknowledgement`, `changes[]`, `trust_request`, `household_members_changed: false`; 409 if already answered or expired |
+| POST | `/api/v1/brain/messages` | `{"text", "incident_id"?}`: an answer to the incident's open question, or an `expected_visit_proposal` (`proposal` to confirm), `explanation`, or `not_understood` |
+| GET | `/api/v1/brain/conversation` | `?incident_id&limit`: messages, oldest first (`role` guardian/owner, `kind`, `text`) |
+| GET / POST | `/api/v1/brain/expected-visits` | GET `?include_past`. POST `{"start_ms", "end_ms", "people"?, "categories"?, "zone_ids"?, "note"?}`: at most 24 h, at most 7 days ahead; other fields are refused (422) |
+| DELETE | `/api/v1/brain/expected-visits/{id}` | cancel |
+| GET | `/api/v1/brain/routine` | `baselines[]` (zone, category, weighted visits, common hours per weekday/weekend), `days_observed` |
+| GET / PUT | `/api/v1/brain/preferences` | `personality` (`quiet_security`, `standard_guardian`, `companion_guardian`), `questions_per_day`, `quiet_hours`, `language` (`en`), `interaction_style`, `notification_frequency`, `remember_conversations` |
+| GET / POST | `/api/v1/brain/devices` | paired household phones. POST `{"label", "member_id"?}` (an enrolled member, or empty) returns the `secret` once |
+| DELETE | `/api/v1/brain/devices/{id}` | revoke: the secret and presence are deleted |
+| POST | `/api/v1/brain/presence` | `{"device_id", "sent_ms", "state": "home\|away"}` with header `X-Sentinel-Signature: hex(HMAC-SHA256(secret, "{device_id}\|{sent_ms}\|{state}"))`; 403 if the signature is bad, the report is stale or it was already seen |
+| DELETE | `/api/v1/brain/memory/{layer}` | `short_term`, `assessments`, `conversation`, `feedback`, `routine`, `expected_visits` or `all` (audited) |
+
+Server-sent events add the topics `brain.observation`, `brain.incident`, `brain.question`, `brain.owner_response`, `brain.feedback`, `brain.memory_updated` and `brain.action_recommended` while the brain is on.
+
 ## Optional accessories and FLAME Mode
 
 All routes below require the same authentication as other data endpoints.

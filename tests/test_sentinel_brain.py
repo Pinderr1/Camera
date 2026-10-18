@@ -1,0 +1,647 @@
+"""Sentinel Brain (src/sentinel/brain/): routine learning, identity evidence fusion,
+memory persistence and retrieval, contextual reasoning, owner questions and replies,
+the Phase 2 API contracts, and the authorization safeguards."""
+
+from __future__ import annotations
+
+import ast
+import json
+import sqlite3
+import tempfile
+import time
+import unittest
+from datetime import datetime, timedelta
+from pathlib import Path
+
+from sentinel.brain.contracts import (
+    RECOMMENDED_ACTIONS,
+    SOURCE_POLICIES,
+    TOPICS,
+    neutral,
+    observation_from_event,
+    observations_from_inspection,
+)
+from sentinel.brain.expectations import ExpectedVisit, parse_declaration, validate_visit
+from sentinel.brain.identity_fusion import fuse_identity
+from sentinel.brain.memory import BrainMemory, ShortTermMemory
+from sentinel.brain.preferences import Preferences, validate_preferences
+from sentinel.brain.presence import PresenceError, PresenceRegistry, sign
+from sentinel.brain.questions import interpret_reply, should_ask
+from sentinel.brain.reasoning import assess, assess_activity
+from sentinel.brain.routine import RoutineMemory
+from sentinel.brain.settings import BrainSettings, validate_brain
+from sentinel.config import validate_config
+from sentinel.identity.gallery import CONSENT_STATEMENT_VERSION
+from sentinel.notify import CallbackNotifier
+from sentinel.runtime import SentinelRuntime
+from sentinel.store import EventStore
+from sentinel.tracker import IoUTracker, TrackerConfig
+from sentinel_helpers import make_config, person
+
+SRC = Path(__file__).resolve().parents[1] / "src" / "sentinel" / "brain"
+DAY_MS = 86_400_000
+MONDAY = datetime(2026, 10, 12)  # a Monday
+ZONES = {"porch": {"id": "porch", "name": "Porch", "type": "entrance"}, "shed": {"id": "shed", "name": "Shed", "type": "restricted"},
+         "yard": {"id": "yard", "name": "Yard", "type": "yard"}}
+
+
+def at(day: int, hour: int, minute: int = 0) -> int:
+    """Local ms on MONDAY + day at hour:minute (naive local time, as rules use)."""
+    return int((MONDAY + timedelta(days=day, hours=hour, minutes=minute)).timestamp() * 1000)
+
+
+def visit(ms: int, zone="porch", label="person", dwell=30.0, zone_type="entrance"):
+    return {"visit_id": f"v{ms}", "site_track_id": "site_x", "label": label, "kind": "", "camera_id": "cam_b", "zone_id": zone,
+            "zone_type": zone_type, "start_ms": ms, "end_ms": ms + int(dwell * 1000), "dwell_s": dwell, "arrived": 1}
+
+
+def trained_routine(days=14, hour=15, settings=None) -> RoutineMemory:
+    """Weekday porch visits every afternoon; every day monitored (also weekends)."""
+    routine = RoutineMemory(settings or BrainSettings(enabled=True))
+    for day in range(days):
+        routine.mark_monitored(at(day, 9))
+        if datetime.fromtimestamp(at(day, 9) / 1000).weekday() < 5:
+            routine.learn_visit(visit(at(day, hour)))
+    return routine
+
+
+def incident(events, *, opened_ms, zones, labels=("person",), severity="medium", status="open"):
+    return {"incident_id": "inc_1", "opened_ms": opened_ms, "updated_ms": events[-1]["timestamp_ms"] if events else opened_ms,
+            "severity": severity, "status": status, "zones": list(zones), "labels": list(labels), "site_track_ids": ["site_1"],
+            "notified_severity": "", "resolution": ""}
+
+
+def event(ms, event_type="zone_entry", zone="porch", severity="medium", rule_id="r1", site="site_1", label="person", details=None):
+    return {"event_id": f"e{ms}{event_type}", "event_type": event_type, "severity": severity, "camera_id": "cam_b", "timestamp_ms": ms,
+            "started_ms": ms, "confidence": 0.82, "summary": f"Person entered {ZONES[zone]['name']}", "label": label, "zone_id": zone,
+            "rule_id": rule_id, "track_ids": ["t1"], "site_track_id": site, "reason_codes": [], "details": details or {}, "incident_id": "inc_1"}
+
+
+# ---------------------------------------------------------------------------- routine
+
+
+class RoutineTests(unittest.TestCase):
+    def test_learning_until_enough_days_then_common_and_rare(self):
+        early = trained_routine(days=3)
+        self.assertEqual(early.expectation("porch", "person", at(3, 15))["status"], "learning")
+        routine = trained_routine(days=21)
+        self.assertEqual(routine.expectation("porch", "person", at(21, 15))["status"], "common")
+        self.assertEqual(routine.expectation("porch", "person", at(21, 3))["status"], "rare")
+        # hour +- 1 counts as "around this hour"
+        self.assertEqual(routine.expectation("porch", "person", at(21, 16))["status"], "common")
+
+    def test_weekends_are_separate(self):
+        routine = trained_routine(days=42)
+        saturday = at(40, 15)  # 2026-11-07 is a Saturday
+        self.assertGreaterEqual(datetime.fromtimestamp(saturday / 1000).weekday(), 5)
+        self.assertEqual(routine.expectation("porch", "person", saturday)["status"], "rare")
+
+    def test_adapts_to_changed_routine_without_retraining(self):
+        settings = BrainSettings(enabled=True, routine_half_life_days=7)
+        routine = RoutineMemory(settings)
+        for day in range(60):
+            routine.mark_monitored(at(day, 6))
+            hour = 8 if day < 30 else 18  # the household changed its schedule
+            routine.learn_visit(visit(at(day, hour)))
+        self.assertEqual(routine.expectation("porch", "person", at(60, 18))["status"], "common")
+        self.assertEqual(routine.expectation("porch", "person", at(60, 8))["status"], "rare")
+
+    def test_long_stay_compared_with_earlier_stays(self):
+        routine = RoutineMemory(BrainSettings(enabled=True))
+        for day in range(20):
+            routine.learn_visit(visit(at(day, 15), dwell=20))
+        self.assertEqual(routine.stay_expectation("porch", "person", 25, at(20, 15))["status"], "usual")
+        self.assertEqual(routine.stay_expectation("porch", "person", 900, at(20, 15))["status"], "long")
+
+    def test_aggregates_only_and_bounded(self):
+        routine = RoutineMemory(BrainSettings(enabled=True, routine_max_keys=10))
+        for index in range(30):
+            routine.learn_visit(visit(at(0, 12), zone=f"zone_{index}"))
+        self.assertLessEqual(len(routine.baselines), 10)
+        stored = json.dumps(routine.to_dict())
+        self.assertNotIn("site_x", stored)  # no subject ids: passers-by are counted, never profiled
+        self.assertNotIn("cam_b", stored)
+
+
+# ---------------------------------------------------------------------------- identity
+
+
+class IdentityFusionTests(unittest.TestCase):
+    known = {"status": "known", "member_id": "mem_1", "reason": "consistent_matches"}
+
+    def test_face_and_phone_agree(self):
+        result = fuse_identity(self.known, [{"device_id": "d", "member_id": "mem_1", "state": "home", "fresh": True, "changed_ms": 0}])
+        self.assertEqual((result["status"], result["confidence"]), ("household_member", 0.9))
+        self.assertEqual(result["grants"], "none")
+
+    def test_face_only_is_weaker_and_names_missing_liveness(self):
+        result = fuse_identity(self.known, [])
+        self.assertEqual((result["status"], result["confidence"]), ("household_member", 0.7))
+        self.assertTrue(any("liveness" in caveat for caveat in result["caveats"]))
+
+    def test_phone_away_contradicts_face(self):
+        result = fuse_identity(self.known, [{"device_id": "d", "member_id": "mem_1", "state": "away", "fresh": True, "changed_ms": 0}])
+        self.assertEqual(result["status"], "possible_household_member")
+        self.assertLess(result["confidence"], 0.7)
+
+    def test_phone_alone_does_not_identify_a_person(self):
+        home_all_day = [{"device_id": "d", "member_id": "mem_1", "state": "home", "fresh": True, "changed_ms": at(0, 8)}]
+        self.assertEqual(fuse_identity(None, home_all_day, subject_first_ms=at(0, 17))["status"], "unverified")
+        arrived = [{"device_id": "d", "member_id": "mem_1", "state": "home", "fresh": True, "changed_ms": at(0, 17) - 30_000}]
+        result = fuse_identity(None, arrived, subject_first_ms=at(0, 17))
+        self.assertEqual(result["status"], "possible_household_member")
+        self.assertLess(result["confidence"], 0.5)
+        stale = [dict(arrived[0], fresh=False)]
+        self.assertEqual(fuse_identity(None, stale, subject_first_ms=at(0, 17))["status"], "unverified")
+
+    def test_unknown_face_stays_not_recognized_with_a_phone_home(self):
+        result = fuse_identity({"status": "unknown", "reason": "no_enrolled_member_matched"},
+                               [{"device_id": "d", "member_id": "mem_1", "state": "home", "fresh": True, "changed_ms": 0}])
+        self.assertEqual(result["status"], "not_recognized")
+        self.assertFalse(result["routine_used"])
+
+
+class PresenceTests(unittest.TestCase):
+    def setUp(self):
+        self.secrets = {}
+        self.registry = PresenceRegistry(self.secrets.get, self.secrets.__setitem__, lambda name: self.secrets.pop(name, None))
+        self.device, self.secret = self.registry.pair("Phone", "mem_1", "owner", 1000)
+
+    def test_signed_fresh_reports_only(self):
+        now = int(time.time() * 1000)
+        device_id = self.device["device_id"]
+        self.registry.report(device_id, now, "home", sign(self.secret, device_id, now, "home"), now)
+        with self.assertRaises(PresenceError):  # replay
+            self.registry.report(device_id, now, "home", sign(self.secret, device_id, now, "home"), now)
+        with self.assertRaises(PresenceError):  # wrong secret
+            self.registry.report(device_id, now + 1, "home", sign("guess", device_id, now + 1, "home"), now)
+        with self.assertRaises(PresenceError):  # tampered state
+            self.registry.report(device_id, now + 2, "away", sign(self.secret, device_id, now + 2, "home"), now)
+        with self.assertRaises(PresenceError):  # stale
+            old = now - 10 * 60_000
+            self.registry.report(device_id, old, "away", sign(self.secret, device_id, old, "away"), now)
+        self.assertEqual(self.registry.current(now, 600)[0]["state"], "home")
+
+    def test_revoke_deletes_secret_and_presence(self):
+        self.assertNotIn(self.secret, json.dumps(self.device))
+        self.registry.revoke(self.device["device_id"])
+        self.assertEqual(self.secrets, {})
+        self.assertEqual(self.registry.current(0, 600), [])
+
+
+# ---------------------------------------------------------------------------- expected visits
+
+
+class ExpectationTests(unittest.TestCase):
+    def test_parse_owner_declaration(self):
+        now = at(0, 14)
+        proposal = parse_declaration("Two friends are coming over tonight", now)
+        self.assertEqual(proposal["people"], 2)
+        self.assertTrue(proposal["confirm_required"])
+        self.assertEqual(datetime.fromtimestamp(proposal["start_ms"] / 1000).hour, 17)
+        self.assertEqual(datetime.fromtimestamp(proposal["end_ms"] / 1000).hour, 2)
+        self.assertIsNone(parse_declaration("What did the cameras see today?", now))
+        self.assertEqual(parse_declaration("3 contractors arriving tomorrow", now)["people"], 3)
+
+    def test_temporary_and_restricted_areas_excluded_by_default(self):
+        now = at(0, 12)
+        visit_ = ExpectedVisit("ev", now, "owner", now, now + 48 * 3_600_000)
+        with self.assertRaises(ValueError):
+            validate_visit(visit_, now, 24, set(ZONES))
+        visit_ = ExpectedVisit("ev", now, "owner", now, now + 3_600_000)
+        validate_visit(visit_, now, 24, set(ZONES))
+        self.assertTrue(visit_.covers_zone("porch", "entrance"))
+        self.assertFalse(visit_.covers_zone("shed", "restricted"))
+
+
+# ---------------------------------------------------------------------------- reasoning
+
+
+class ReasoningTests(unittest.TestCase):
+    def _assess(self, events, *, zones, opened_ms, expected=(), routine=None, identities=None, feedback=(), severity="medium"):
+        return assess(incident(events, opened_ms=opened_ms, zones=zones, severity=severity), events, zones=ZONES, routine=routine,
+                      expected=list(expected), identities=identities or {}, feedback=list(feedback), arm_mode="away")
+
+    def test_afternoon_doorstep_is_routine_low_risk(self):
+        routine = trained_routine(days=21)
+        observation = {"category": "person", "zone_id": "porch", "action": "seen", "timestamp_ms": at(21, 15), "subject_id": "s"}
+        result = assess_activity(observation, zones=ZONES, routine=routine, expected=[])
+        self.assertEqual(result["classification"], "routine")
+        self.assertEqual(result["recommended_action"], "log_only")
+        night = assess_activity(dict(observation, timestamp_ms=at(21, 3)), zones=ZONES, routine=routine, expected=[])
+        self.assertEqual(night["classification"], "unusual")
+        self.assertEqual(night["recommended_action"], "include_in_summary")  # information only
+
+    def test_restricted_area_at_night_is_urgent_and_not_dismissed_by_expected_visit(self):
+        start = at(1, 2)
+        tonight = ExpectedVisit("ev1", start - 3_600_000, "owner", start - 3_600_000, start + 3_600_000, people=2)
+        events = [event(start, zone="shed", severity="high")]
+        result = self._assess(events, zones=["shed"], opened_ms=start, expected=[tonight], severity="high")
+        self.assertEqual(result["classification"], "urgent_review")
+        self.assertEqual(result["recommended_action"], "review_now")
+        self.assertTrue(any(item["basis"] == "configuration" for item in result["context"]))
+        self.assertEqual(result["expected_visit_id"], "")  # restricted areas are outside the declared visit
+        for item in result["observed"]:
+            self.assertEqual(item["basis"], "observed")
+
+    def test_expected_visit_and_its_limits(self):
+        start = at(0, 19)
+        tonight = ExpectedVisit("ev1", start - 60_000, "owner", start - 60_000, start + 3 * 3_600_000, people=2)
+        two = [event(start, site="site_1"), event(start + 1000, site="site_2")]
+        self.assertEqual(self._assess(two, zones=["porch"], opened_ms=start, expected=[tonight])["classification"], "expected")
+        three = two + [event(start + 2000, site="site_3")]
+        result = self._assess(three, zones=["porch"], opened_ms=start, expected=[tonight])
+        self.assertEqual(result["classification"], "needs_attention")
+        self.assertIn("more people than the declared visit", result["reasons"])
+
+    def test_unusual_never_raises_above_information(self):
+        routine = trained_routine(days=21)
+        low = [event(at(21, 3), severity="low")]
+        result = self._assess(low, zones=["porch"], opened_ms=at(21, 3), routine=routine, severity="low")
+        self.assertEqual(result["classification"], "unusual")
+        self.assertEqual(result["recommended_action"], "include_in_summary")
+        self.assertLess(result["level"], 4)
+
+    def test_confirmed_feedback_calms_repeated_unusual_activity(self):
+        routine = trained_routine(days=21)
+        feedback = [{"incident_id": f"i{n}", "label": "expected_activity", "zone_ids": ["porch"], "rule_ids": ["r1"], "hour": 3} for n in range(3)]
+        low = [event(at(21, 3), severity="low")]
+        result = self._assess(low, zones=["porch"], opened_ms=at(21, 3), routine=routine, feedback=feedback, severity="low")
+        self.assertEqual(result["classification"], "routine")
+        self.assertTrue(any(item["basis"] == "feedback" for item in result["context"]))
+        # ... but feedback never calms a rule the owner set to medium
+        medium = [event(at(21, 3), severity="medium")]
+        self.assertEqual(self._assess(medium, zones=["porch"], opened_ms=at(21, 3), routine=routine, feedback=feedback)["classification"],
+                         "needs_attention")
+
+    def test_household_member_recognition(self):
+        events = [event(at(0, 18), severity="low")]
+        member = {"site_1": fuse_identity({"status": "known", "member_id": "m1"}, [])}
+        result = self._assess(events, zones=["porch"], opened_ms=at(0, 18), identities=member, severity="low")
+        self.assertEqual(result["classification"], "household")
+        high = [event(at(0, 18), severity="high", zone="shed")]
+        self.assertEqual(self._assess(high, zones=["shed"], opened_ms=at(0, 18), identities=member, severity="high")["classification"],
+                         "urgent_review")
+
+    def test_text_is_neutral_and_confidence_not_claimed_calibrated(self):
+        result = self._assess([event(at(1, 2), zone="shed", severity="high")], zones=["shed"], opened_ms=at(1, 2), severity="high")
+        texts = [result["summary"], *result["reasons"], *(item["text"] for item in result["context"])]
+        self.assertTrue(all(neutral(text) for text in texts), texts)
+        self.assertFalse(result["confidence"]["calibrated"])
+        self.assertIn("alert policy", result["alert_note"])
+
+
+class QuestionTests(unittest.TestCase):
+    def test_reply_interpretation(self):
+        cases = {"Yes, they're my friends": "expected", "yes": "expected", "That's my wife": "expected", "No": "not_expected",
+                 "not expected": "not_expected", "I don't know who that is": "not_expected", "not sure": "unsure", "maybe": "unsure",
+                 "No worries, it's my friend": None, "what's the weather": None}
+        for text, expected in cases.items():
+            self.assertEqual(interpret_reply(text)["reply_id"], expected, text)
+        self.assertTrue(interpret_reply("They're my friends, remember them")["trust_request"])
+        self.assertFalse(interpret_reply("Yes")["trust_request"])
+
+    def test_question_policy(self):
+        base = {"classification": "needs_attention", "subjects": {"categories": ["person"]}, "resolution": ""}
+        standard = Preferences()
+        self.assertTrue(should_ask(base, standard, 0, False)[0])
+        self.assertFalse(should_ask(base, standard, 3, False)[0])  # daily budget
+        self.assertFalse(should_ask(base, Preferences(personality="quiet_security"), 0, False)[0])
+        self.assertFalse(should_ask(dict(base, classification="household"), Preferences(personality="companion_guardian"), 0, False)[0])
+        self.assertFalse(should_ask(dict(base, subjects={"categories": ["animal"]}), standard, 0, False)[0])
+        with self.assertRaises(ValueError):
+            validate_preferences({"personality": "chatty"})
+        with self.assertRaises(ValueError):
+            validate_preferences({"quiet_hours": {"start": "25:00", "end": "07:00"}})
+
+
+# ---------------------------------------------------------------------------- contracts and safeguards
+
+
+class ContractTests(unittest.TestCase):
+    def test_source_policies_follow_the_product_boundaries(self):
+        self.assertTrue(SOURCE_POLICIES["fixed_camera"].feeds_routine)
+        for kind in ("drone", "indoor_drone", "ground_robot"):
+            policy = SOURCE_POLICIES[kind]
+            self.assertFalse(policy.feeds_zone_rules or policy.feeds_routine or policy.identity_linkable, kind)
+        request = {"request_id": "r1", "incident_id": "inc_1", "drone_id": "d1",
+                   "observations": {"video": {"coverage": "partial"}, "observations": [{"observation_id": "o1", "label": "person", "last_ms": 5,
+                                                                                          "max_confidence": 0.7, "frames": 4, "position": {}}]}}
+        [observation] = observations_from_inspection(request)
+        self.assertEqual((observation.source_kind, observation.subject_id, observation.zone_id), ("drone", "", ""))
+        short = ShortTermMemory(BrainSettings(enabled=True))
+        short.add(observation)
+        self.assertEqual(short.subjects, {})  # never linked to a fixed-camera subject
+
+    def test_no_physical_or_outside_actions(self):
+        for name in RECOMMENDED_ACTIONS:
+            for word in ("dispatch", "confront", "deter", "chase", "fly", "launch", "call", "police", "unlock", "siren", "spray"):
+                self.assertNotIn(word, name)
+
+    def test_brain_never_commands_hardware_or_enrolls(self):
+        source = "\n".join(path.read_text(encoding="utf-8") for path in SRC.glob("*.py"))
+        for forbidden in ("request_inspection(", ".approve(", ".goto(", "set_mode(", "add_member(", "add_templates(", "update_settings(",
+                          "site.save(", "SiteConfigManager"):
+            self.assertNotIn(forbidden, source, forbidden)
+
+    def test_core_is_standard_library(self):
+        for path in SRC.glob("*.py"):
+            if path.name == "routes.py":
+                continue
+            tree = ast.parse(path.read_text(encoding="utf-8"))
+            for node in ast.walk(tree):
+                names = [alias.name for alias in node.names] if isinstance(node, ast.Import) else [node.module or ""] if isinstance(node, ast.ImportFrom) else []
+                for name in names:
+                    self.assertFalse(name.split(".")[0] in ("cv2", "numpy", "fastapi", "pydantic"), f"{path.name} imports {name}")
+
+    def test_config_validation(self):
+        errors = []
+        validate_brain({"brain": {"enabled": "yes", "rare_rate": 0.3, "common_rate": 0.2, "bogus": 1, "retention_days": {"message": 0}}}, errors)
+        self.assertEqual(len(errors), 4, errors)
+        validate_config(make_config(brain={"enabled": True, "retention_days": {"feedback": 400}}))
+
+    def test_event_observation(self):
+        payload = event(at(0, 12), event_type="activity", severity="info")
+        observation = observation_from_event(payload, {"porch": "entrance"})
+        self.assertEqual((observation.action, observation.zone_type, observation.source_kind), ("seen", "entrance", "fixed_camera"))
+        self.assertIsNone(observation_from_event(dict(payload, event_type="camera_offline"), {}))
+
+
+# ---------------------------------------------------------------------------- end to end
+
+
+SHED_HIGH = {"id": "shed_entry", "type": "zone_entry", "zones": ["shed"], "classes": ["person"], "severity": "high"}
+YARD_MEDIUM = {"id": "yard_entry", "type": "zone_entry", "zones": ["yard"], "classes": ["person"], "severity": "medium"}
+
+
+class RuntimeDriver:
+    """Scripted detections through the real tracker, engine, incidents, alert policy and brain."""
+
+    def __init__(self, runtime: SentinelRuntime, start_ms: int, fps: float = 5.0):
+        self.runtime = runtime
+        self.now = start_ms
+        self.step = int(1000 / fps)
+        self.trackers = {camera_id: IoUTracker(camera_id, TrackerConfig(min_hits=2)) for camera_id in runtime.camera_configs}
+
+    def run(self, seconds: float, detections: dict | None = None):
+        for _ in range(int(seconds * 1000 / self.step)):
+            self.now += self.step
+            for camera_id, tracker in self.trackers.items():
+                active, ended = tracker.update((detections or {}).get(camera_id, []), self.now)
+                self.runtime.update_camera_status(camera_id, connected=True, last_frame_ms=self.now)
+                self.runtime.process_camera_update(camera_id, self.now, active, ended)
+            if self.now % 1000 < self.step:
+                self.runtime.housekeeping(self.now)
+        return self
+
+
+class EndToEndTests(unittest.TestCase):
+    def setUp(self):
+        self.folder = tempfile.TemporaryDirectory()
+        self.notifications = []
+        self.topics = []
+
+    def tearDown(self):
+        self.folder.cleanup()
+
+    def runtime(self, rules, brain=None):
+        config = make_config(rules=rules, brain={"enabled": True} if brain is None else brain)
+        runtime = SentinelRuntime(config, storage_dir=self.folder.name, notifiers=[CallbackNotifier("capture", self.notifications.append)])
+        runtime.update_settings({"arm_mode": "away"}, "test")
+        runtime.bus.subscribe(lambda topic, payload: self.topics.append((topic, payload)))
+        return runtime
+
+    def walk_into(self, runtime, start_ms, x=0.75):
+        driver = RuntimeDriver(runtime, start_ms)
+        driver.run(6, {"cam_a": [person(x, 0.6)]}).run(200)  # in view, then gone; the incident closes
+        runtime.brain.flush(10)
+        return driver
+
+    def test_vertical_slice_question_reply_and_memory(self):
+        runtime = self.runtime([YARD_MEDIUM])
+        try:
+            self.walk_into(runtime, at(0, 19), x=0.25)
+            [assessment] = runtime.brain.assessments()
+            self.assertEqual(assessment["classification"], "needs_attention")
+            self.assertTrue(assessment["question_id"])
+            topics = {topic for topic, _ in self.topics}
+            for key in ("observation", "incident", "question", "action_recommended"):
+                self.assertIn(TOPICS[key], topics)
+            [question] = runtime.brain.questions("open")
+            self.assertIn("Were you expecting", question["text"])
+            self.assertTrue(neutral(question["text"]))
+
+            result = runtime.brain.answer(question["question_id"], "owner", text="Yes, they're my friends. Remember them from now on.")
+            self.assertEqual(result["reply_id"], "expected")
+            self.assertTrue(result["trust_request"])
+            self.assertIn("I'll treat this visit as expected", result["acknowledgement"])
+            self.assertIn("consent", result["acknowledgement"])
+            self.assertFalse(result["household_members_changed"])
+            self.assertEqual(runtime.identity_gallery.members(), [])  # nobody enrolled, nothing trusted
+            visits = runtime.brain.expected_visits(include_past=True)
+            self.assertEqual(len(visits), 1)
+            self.assertLessEqual(visits[0]["end_ms"] - visits[0]["start_ms"], 2 * 3_600_000)
+            self.assertTrue(visits[0]["subject_ids"])  # this visit only
+
+            memory = runtime.brain.recall(assessment["incident_id"])
+            self.assertEqual(memory["incident"]["resolution"], "expected_activity")
+            self.assertEqual(memory["assessment"]["classification"], "expected")
+            self.assertEqual([m["role"] for m in memory["conversation"]], ["guardian", "owner", "guardian"])
+            self.assertEqual(memory["feedback"][0]["label"], "expected_activity")
+            for key in ("owner_response", "feedback", "memory_updated"):
+                self.assertIn(TOPICS[key], {topic for topic, _ in self.topics})
+            context = runtime.brain.context(assessment["incident_id"])
+            self.assertIn("never enrolls anyone", " ".join(context["guardrails"]))
+        finally:
+            runtime.close()
+
+    def test_brain_never_changes_alerts(self):
+        notifications = {}
+        for enabled in (False, True):
+            self.notifications.clear()
+            self.folder.cleanup()
+            self.folder = tempfile.TemporaryDirectory()
+            runtime = self.runtime([SHED_HIGH, YARD_MEDIUM], brain={"enabled": enabled})
+            try:
+                if enabled:
+                    runtime.brain.declare_visit({"start_ms": int(time.time() * 1000), "end_ms": int(time.time() * 1000) + 3_600_000}, "owner")
+                driver = RuntimeDriver(runtime, at(1, 2))
+                driver.run(6, {"cam_a": [person(0.25, 0.6)]}).run(6, {"cam_a": [person(0.75, 0.6)]}).run(200)
+                if enabled:
+                    runtime.brain.flush(10)
+                notifications[enabled] = [(n.severity, n.kind) for n in self.notifications]
+                if not enabled:
+                    self.assertIsNone(runtime.brain)
+                    db = sqlite3.connect(Path(self.folder.name) / "sentinel.db")
+                    try:
+                        self.assertEqual(db.execute("SELECT COUNT(*) FROM brain_records").fetchone()[0], 0)
+                    finally:
+                        db.close()
+            finally:
+                runtime.close()
+        self.assertTrue(notifications[False])
+        self.assertEqual(notifications[True], notifications[False])
+
+    def test_memory_persists_across_restart(self):
+        runtime = self.runtime([YARD_MEDIUM])
+        try:
+            self.walk_into(runtime, at(0, 19), x=0.25)
+            [question] = runtime.brain.questions("open")
+            runtime.brain.answer(question["question_id"], "owner", reply_id="not_expected")
+            runtime.brain.update_preferences({"personality": "companion_guardian"}, "owner")
+            runtime.brain.routine.learn_visit(visit(at(0, 12), zone="yard", zone_type="yard"))
+            incident_id = question["incident_id"]
+        finally:
+            runtime.close()
+        runtime = self.runtime([YARD_MEDIUM])
+        try:
+            brain = runtime.brain
+            self.assertEqual(brain.preferences.personality, "companion_guardian")
+            self.assertIn("yard|person", brain.routine.baselines)
+            memory = brain.recall(incident_id)
+            self.assertEqual(memory["assessment"]["incident_id"], incident_id)
+            self.assertEqual(memory["questions"][0]["status"], "answered")
+            self.assertEqual(memory["feedback"][0]["label"], "not_expected")
+            self.assertEqual(memory["conversation"][1]["text"], "No, not expected")
+            self.assertEqual(len(brain.assessments(classification="needs_attention")), 1)
+            self.assertEqual(brain.assessments(text="yard")[0]["incident_id"], incident_id)
+            deleted = brain.forget("conversation", "owner")
+            self.assertGreater(deleted["conversation"], 0)
+            self.assertEqual(brain.conversation(incident_id), [])
+        finally:
+            runtime.close()
+
+    def test_queue_overflow_never_blocks_and_is_reported(self):
+        runtime = self.runtime([], brain={"enabled": True, "queue_size": 10})
+        try:
+            with runtime.brain._lock:  # worker stuck: the bus callback must still return at once
+                started = time.monotonic()
+                for index in range(200):
+                    runtime.bus.publish("event", event(at(0, 12) + index, event_type="activity", severity="info"))
+                self.assertLess(time.monotonic() - started, 1.0)
+            self.assertGreater(runtime.brain.dropped, 0)
+            runtime.housekeeping(at(0, 12))
+            self.assertEqual(runtime.health.components["brain"]["state"], "degraded")
+        finally:
+            runtime.close()
+
+
+    def test_processing_error_is_contained_and_reported(self):
+        runtime = self.runtime([YARD_MEDIUM])
+        try:
+            runtime.bus.publish("incident", {"incident_id": "broken"})  # malformed: the worker fails on it
+            runtime.brain.flush(5)
+            self.assertEqual(runtime.brain.errors, 1)
+            runtime.housekeeping(at(0, 19))
+            self.assertEqual(runtime.health.components["brain"]["state"], "degraded")
+            self.walk_into(runtime, at(0, 19), x=0.25)  # and keeps working
+            self.assertEqual(len(runtime.brain.assessments()), 1)
+        finally:
+            runtime.close()
+
+    def test_consent_withdrawal_reaches_brain_memory(self):
+        runtime = self.runtime([YARD_MEDIUM])
+        try:
+            member = runtime.identity_gallery.add_member("Alex", {"agreed": True, "given_by": "Alex", "relationship": "self", "method": "in_person",
+                                                                  "statement_version": CONSENT_STATEMENT_VERSION},
+                                                         "owner", 1)
+            device = runtime.brain.pair_device("Alex's phone", member["member_id"], "owner")
+            runtime.brain.memory.save_assessment({"incident_id": "inc_x", "assessed_ms": 1, "opened_ms": 1, "classification": "household",
+                                                  "summary": "", "identities": {"s": {"status": "household_member", "member_id": member["member_id"]}}}, 1)
+            removed = runtime.identity_member_removed(member["member_id"], "owner")
+            self.assertEqual(removed["brain"], {"devices_unlinked": 1, "assessments_scrubbed": 1})
+            self.assertEqual(runtime.brain.devices()[0]["member_id"], "")
+            self.assertEqual(runtime.brain.memory.get_assessment("inc_x")["identities"]["s"]["member_id"], "")
+            self.assertNotIn(device["secret"], json.dumps(runtime.store.list_brain_records("device")))
+        finally:
+            runtime.close()
+
+    def test_quiet_hours_delay_questions_except_urgent(self):
+        from sentinel.brain.questions import new_question
+
+        prefs = Preferences(quiet_hours={"start": "22:00", "end": "07:00"})
+        night = {"incident_id": "i", "assessed_ms": at(0, 23), "classification": "needs_attention", "zones": ["yard"], "observed": [],
+                 "subjects": {"people": 1, "categories": ["person"], "site_track_ids": ["s"]}, "identities": {}}
+        question = new_question("q_i", night, {"yard": "Yard"}, prefs)
+        self.assertEqual(datetime.fromtimestamp(question["deliver_after_ms"] / 1000).hour, 7)
+        urgent = new_question("q_j", dict(night, classification="urgent_review"), {"yard": "Yard"}, prefs)
+        self.assertEqual(urgent["deliver_after_ms"], at(0, 23))
+
+
+class MemoryEncryptionTests(unittest.TestCase):
+    def test_owner_text_is_sealed_at_rest(self):
+        with tempfile.TemporaryDirectory() as folder:
+            store = EventStore(Path(folder) / "sentinel.db")
+            memory = BrainMemory(store, BrainSettings(enabled=True), protect=lambda data: data[::-1], unprotect=lambda data: data[::-1])
+            memory.add_message({"message_id": "m1", "incident_id": "i1", "created_ms": 1, "role": "owner", "kind": "message",
+                                "text": "Sam and Ali are visiting"}, owner_text=True)
+            raw = store.list_brain_records("message")[0]
+            self.assertNotIn("Sam", json.dumps(raw))
+            self.assertEqual(memory.list_messages()[0]["text"], "Sam and Ali are visiting")
+            store.close()
+
+
+class ApiContractTests(unittest.TestCase):
+    def test_phase2_routes(self):
+        try:
+            from fastapi.testclient import TestClient
+        except ImportError:
+            self.skipTest("fastapi not installed")
+        from sentinel.api import create_app
+        from sentinel.service import SentinelService
+
+        with tempfile.TemporaryDirectory() as folder:
+            config = make_config(rules=[YARD_MEDIUM], brain={"enabled": True}, storage={"dir": folder})
+            service = SentinelService(config, start_cameras=False)
+            try:
+                client = TestClient(create_app(service, api_token=None))
+                self.assertTrue(client.get("/api/v1/brain").json()["enabled"])
+                now = int(time.time() * 1000)
+                declared = client.post("/api/v1/brain/expected-visits", json={"start_ms": now, "end_ms": now + 3_600_000, "people": 2})
+                self.assertEqual(declared.status_code, 200, declared.text)
+                # Extra fields are refused: an expected visit cannot carry trust or enrollment.
+                self.assertEqual(client.post("/api/v1/brain/expected-visits",
+                                             json={"start_ms": now, "end_ms": now + 1000, "trusted": True}).status_code, 422)
+                self.assertEqual(client.post("/api/v1/brain/expected-visits", json={"start_ms": now, "end_ms": now + 90 * 3_600_000}).status_code, 400)
+                proposal = client.post("/api/v1/brain/messages", json={"text": "Two friends are coming over tonight"}).json()
+                self.assertEqual(proposal["kind"], "expected_visit_proposal")
+                self.assertEqual(proposal["proposal"]["people"], 2)
+                self.assertEqual(len(client.get("/api/v1/brain/expected-visits").json()), 1)  # a proposal is not saved
+                self.assertEqual(client.put("/api/v1/brain/preferences", json={"personality": "quiet_security"}).json()["personality"], "quiet_security")
+                self.assertEqual(client.put("/api/v1/brain/preferences", json={"personality": "loud"}).status_code, 422)
+                device = client.post("/api/v1/brain/devices", json={"label": "Owner phone"}).json()
+                sent = int(time.time() * 1000)
+                signature = sign(device["secret"], device["device_id"], sent, "home")
+                body = {"device_id": device["device_id"], "sent_ms": sent, "state": "home"}
+                self.assertEqual(client.post("/api/v1/brain/presence", json=body, headers={"X-Sentinel-Signature": signature}).status_code, 200)
+                self.assertEqual(client.post("/api/v1/brain/presence", json=dict(body, sent_ms=sent + 1),
+                                             headers={"X-Sentinel-Signature": "0" * 64}).status_code, 403)
+                self.assertNotIn("secret", json.dumps(client.get("/api/v1/brain/devices").json()))
+                self.assertEqual(client.post("/api/v1/brain/devices", json={"label": "x", "member_id": "nobody"}).status_code, 400)
+                self.assertEqual(client.get("/api/v1/brain/incidents/none").status_code, 404)
+                self.assertEqual(client.delete("/api/v1/brain/memory/expected_visits").status_code, 200)
+                self.assertEqual(client.get("/api/v1/brain/expected-visits").json(), [])
+                self.assertIn("baselines", client.get("/api/v1/brain/routine").json())
+            finally:
+                service.stop()
+
+    def test_off_by_default(self):
+        try:
+            from fastapi.testclient import TestClient
+        except ImportError:
+            self.skipTest("fastapi not installed")
+        from sentinel.api import create_app
+        from sentinel.service import SentinelService
+
+        with tempfile.TemporaryDirectory() as folder:
+            service = SentinelService(make_config(storage={"dir": folder}), start_cameras=False)
+            try:
+                client = TestClient(create_app(service, api_token=None))
+                self.assertEqual(client.get("/api/v1/brain").json(), {"enabled": False})
+                self.assertEqual(client.get("/api/v1/brain/questions").status_code, 409)
+            finally:
+                service.stop()
+
+
+if __name__ == "__main__":
+    unittest.main()

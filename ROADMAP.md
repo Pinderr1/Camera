@@ -44,6 +44,14 @@ V1 software is frozen at the drone-reliability and accessories/FLAME commits of 
   - planner geometry against a real site;
   - any physical aircraft, aerial footage or accessory.
 
+## Sentinel Brain: core intelligence foundation (2026-10-17, owner's request)
+
+An exception to the freeze that the owner asked for. It is off by default (`brain.enabled`) and advisory: alerts, rules and live behaviour are unchanged, and with the brain on the alert decisions are identical (tested). Details: [docs/brain.md](docs/brain.md).
+- **Built:** hardware-independent observation contracts with per-source policies (camera / drone / robot / sensor / phone); incremental routine memory (weekday/weekend × hour, stay lengths, half-life decay, aggregates only); identity evidence fusion (face × signed presence from paired phones; routine never counts); explainable incident assessments (observed vs context, reasons, uncalibrated confidence, one recommended action, the alert policy's actual decision); memory layers in `brain_records` with retention, deletion and DPAPI-encrypted owner text; Phase 2 contracts (questions with quick replies, replies, expected visits, declarations as proposals to confirm, feedback and corrections, conversation history, context for a conversational client, personalities and preferences); `/api/v1/brain` and `brain.*` SSE topics.
+- **Tested:** unit and end-to-end tests through the real tracker, engine, incidents and alert policy (`tests/test_sentinel_brain.py`). **Synthetic data only**: no real household routine, no owner replies, no paired phone.
+- **Not built:** fence peeking and climbing, and window activity (these need pose evidence and labelled footage); face liveness; push delivery of questions and the app (Phase 3); calibrated confidence; member-level routines (owner decision needed); HTTP ingestion for non-camera sources.
+- **Next:** turn it on during the first real-camera pilot and review its assessments against the owner's own outcomes for at least two weeks before any part of it is allowed to influence notifications. That would be a separate owner decision.
+
 ## AI Test Lab, dataset library and training workflow (2026-10-17, owner's request)
 
 An exception to the freeze that the owner asked for. It is evaluation tooling only: live camera behaviour is unchanged, and no model was trained or changed.

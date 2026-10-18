@@ -146,6 +146,15 @@ Full detail: [assistant.md](./assistant.md).
 - `assistant/guide.py`: the deterministic built-in guide over the same tools. `assistant/provider.py`: provider interface, selection and the Anthropic implementation (optional `anthropic` SDK). `assistant/deepseek.py`: DeepSeek over its OpenAI-format Chat Completions API (`httpx`), translating messages, tool calls and `reasoning_content`. `assistant/privacy.py`: secret scrubbing and address placeholders. `assistant/store.py`: conversations under `<storage>/assistant/`. `assistant/routes.py`: `/api/v1/assistant`.
 - Settings: the `assistant` config section (validated in `assistant/settings.py`); provider keys live in the credential store or `DEEPSEEK_API_KEY` / `ANTHROPIC_API_KEY`.
 
+### 15. Sentinel Brain (`brain/`, off by default)
+Full detail: [brain.md](./brain.md). An advisory layer over the pipeline above: it never changes alerts, rules, config or devices.
+- `brain/contracts.py`: hardware-independent `Observation`, `SOURCE_POLICIES` (what fixed cameras, drones, robots, sensors and phones may influence), `brain.*` bus topics, `RECOMMENDED_ACTIONS`, neutral-wording check.
+- `brain/routine.py`: incremental routine baselines per zone and category (weekday/weekend × hour ± 1, stay histogram), decayed by half-life; aggregates only.
+- `brain/identity_fusion.py` + `brain/presence.py`: face status × signed reports from paired phones; routine is never identity evidence; results grant nothing.
+- `brain/reasoning.py`: `assess()` (incident → observed facts, context with basis, classification, reasons, uncalibrated confidence, recommended action, the alert policy's decision) and `assess_activity()` for ordinary activity.
+- `brain/questions.py`, `brain/expectations.py`, `brain/preferences.py`: owner questions with quick replies, reply interpretation, temporary expected visits and the declaration parser, personalities.
+- `brain/memory.py`: short-term memory and the long-term layers in the `brain_records` table (owner text DPAPI-encrypted). `brain/service.py`: the bus subscriber, worker and owner actions. `brain/routes.py`: `/api/v1/brain`.
+
 ## Configuration editing (`site_config.py`, `credentials.py`)
 - `SiteConfigManager` owns the editable config. `load_effective` prefers `<storage>/site.json` over the file the service was started with (which is never modified). Every mutation is validated as a whole, written atomically (10 backups in `config_history/`), and then passed to `SentinelService.apply_config`.
 - `apply_config` → `SentinelRuntime.reconfigure`: rebuilds the engine (zones, rules, topology, correlator), alert policy, and incident settings. It keeps open incidents, settings, and history. In-flight tracks restart because zone geometry may have changed. Only camera workers whose config changed are restarted.
@@ -163,6 +172,8 @@ Optional species recognition: `guardian.species_classifier` (enabled, model_dir,
 
 Household-member recognition (`identity/`, off by default): top-level `identity` (enabled, zones, detector_model, recognizer_model, match_threshold, unknown_below, min_margin, min_agreeing, min_unknown, min_face_px, min_face_score, recheck_s, max_attempts, queue_size, cpu_threads, enroll_min_face_px, enroll_min_photos, max_templates). `zones` is required when enabled and may not name street, sidewalk or ignore zones. Rule fields `identity_filter` (`any` | `not_known`) and `identity_wait_s` (0–10, `zone_entry` only). Camera workers call `runtime.identity_frame()` after each processed frame; `IdentityMonitor.requests` picks person tracks in recognition zones that are due, the camera thread copies the upper part of each box, and one `IdentityService` worker (bounded queue) finds the face, compares its template with the gallery, discards the template and hands only the verdict to `IdentityMonitor.result` under the runtime lock. The engine reads `identity_lookup(site_track_id)` only when recognition is on. Status changes become `identity` info events. The gallery is `<storage>/identity/gallery.dat` (DPAPI). See [identity.md](./identity.md).
 
+Sentinel Brain (`brain/`, off by default): top-level `brain` (enabled, routine_half_life_days, routine_min_days, rare_rate, common_rate, routine_max_keys, short_term_minutes, short_term_max, queue_size, presence_max_age_s, expected_visit_max_hours, encrypt_text, retention_days {assessment, question, message, feedback, expected_visit, memory_update}). Validated in `brain/settings.validate_brain`. The runtime builds `BrainService` when enabled; bus callbacks only enqueue, and `housekeeping` queues finished visits and a minute tick, and reports the `brain` health component. Records live in `brain_records` (`sentinel.db`). See [brain.md](./brain.md).
+
 New rule type `zone_approach` (`zones` required; `within` 0.1–20 body heights, default 2; `min_closing` 0.2–20, default 1; `window_s` 1–60, default 4).
 
 Drone person standoff: `drone.safety.person_standoff_m` (10–100, default 30). People are reported by the incident behind a request (the inspected zone, when the incident involved a person), by the fixed cameras (`runtime.person_map_areas()`, a lock-free snapshot of zones with a person present now) and by the drone's own video. See [identity.md](./identity.md#drone-person-standoff).
@@ -174,6 +185,7 @@ Runtime settings (arm mode, sensitivity, notifications on/off) are changed throu
 - One thread per camera: the capture reader (OpenCV sources only) plus the worker, owned by `WorkerSupervisor`.
 - `SentinelRuntime` serializes engine, incident, and store access with an `RLock`.
 - Separate threads handle housekeeping (1 s: supervision, expiry, incident close, escalations, camera health; 10 s: run-state heartbeat; 15 s: resource sampling; 60 s: storage guard; hourly: retention; daily: backup, on its own short-lived thread), the drone safety loop (0.5 s), and the notification dispatcher.
+- The optional Sentinel Brain runs one worker thread fed by a bounded queue. Its lock order is brain → runtime: the worker never takes the runtime lock, and the runtime never waits for the brain.
 - Under `sentinel run`, a separate supervisor process owns the server process.
 - Uvicorn serves the API on its own event loop. SSE subscribers receive bus messages through `loop.call_soon_threadsafe`.
 

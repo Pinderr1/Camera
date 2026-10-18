@@ -111,6 +111,8 @@ class SentinelRuntime:
         self.identity_service = None
         self._identity_seq = 0
         self._configure_identity()
+        self.brain = None  # optional Sentinel Brain (brain/): advisory assessments, memory, owner questions
+        self._configure_brain()
 
     def reconfigure(self, config: dict[str, Any]) -> None:
         """Apply an edited site config. Zones, rules, topology, and alert policy
@@ -125,6 +127,7 @@ class SentinelRuntime:
             self._configure_species()
             self.identity = IdentityMonitor(config)
             self._configure_identity()
+            self._configure_brain()
             if not self._fixed_notifiers:  # channels edited in the dashboard apply without a restart
                 self.dispatcher.notifiers = build_notifiers(config, self.media_root, self._mqtt_publish, self.secrets.get)
             self.zones = zone_index(config)
@@ -302,6 +305,26 @@ class SentinelRuntime:
             log.warning("face check skipped on %s: %s", camera_id, error)
             self._identity_health("degraded", f"face checks failed: {str(error)[:160]}")
 
+    # ---- Sentinel Brain (brain/) ------------------------------------------------------
+
+    def _configure_brain(self) -> None:
+        """Start, keep, restart or stop the brain to match the config. Called with the runtime
+        lock held during reconfigure, so a stopping brain is never waited for here."""
+        from .brain.settings import BrainSettings
+
+        settings = BrainSettings.from_dict(self.config.get("brain"))
+        if self.brain is not None and (not settings.enabled or self.brain.settings != settings):
+            self.brain.stop(wait=False)
+            self.brain = None
+        if not settings.enabled:
+            self.health.components.pop("brain", None)
+            return
+        if self.brain is None:
+            from .brain.service import BrainService
+
+            self.brain = BrainService(self, settings)
+            self.brain.start()
+
     IDENTITY_TEXT = {
         "known": "{who} in {where} recognized as a household member",
         "unknown": "{who} in {where} did not match any enrolled household member",
@@ -338,6 +361,8 @@ class SentinelRuntime:
             if changes:
                 self._identity_changes(changes, int(time.time() * 1000))
         removed["events_scrubbed"] = self.store.scrub_identity(member_id)
+        if self.brain is not None:
+            removed["brain"] = self.brain.forget_member(member_id)
         self.store.audit(actor, "identity_member_removed", {"member_id": member_id, "templates_deleted": removed["templates_deleted"],
                                                              "events_scrubbed": removed["events_scrubbed"]})
         return removed
@@ -641,6 +666,13 @@ class SentinelRuntime:
             visits, trips = self.engine.drain_activity()
             if (visits or trips) and self.config.get("activity", {}).get("enabled", True):
                 self.store.add_activity(visits, trips)
+            if self.brain is not None:  # queued for the brain worker; never waits
+                monitoring = any(status.get("health", {}).get("state") in ("monitoring", "unverified") or status.get("connected")
+                                 for status in self.camera_status.values())
+                self.brain.activity(visits, now_ms, monitoring)
+                state, detail = self.brain.health_report()
+                if state != self.health.components.get("brain", {}).get("state", "ok"):
+                    self.health.set_component("brain", state, detail, now_ms, notify=False)
             self.health.evaluate(self.camera_status, now_ms)
             if self.store.last_write_ok:
                 self.health.set_component("database", "ok", "", now_ms)
@@ -695,6 +727,8 @@ class SentinelRuntime:
             }
 
     def close(self) -> None:
+        if self.brain is not None:
+            self.brain.stop()
         if self.species is not None:
             self.species.stop()
         if self.identity_service is not None:

@@ -75,6 +75,7 @@ History: the repo started as CameraAI, a senior night-safety monitor (`src/senio
 | AI Test Lab (Lab tab): recorded clips through the real detector, tracker, engine, rules, Guardian, SpeciesNet and alert policy; overlay playback, error navigation against labels, side-by-side model comparison, simulated alerts, owner corrections; scenes per video (presets residential/retail/parking lot/wildlife, zones drawn and resized on the footage, `public` areas as ordinary activity, rule toggles, virtual clock for after-hours rules) never touching the site config; every event explains rule, zone, duration, confidence and the alert decision (`docs/test-lab.md`) | Built; unit tests (`tests/test_sentinel_lab.py`) and Edge checks on real models (wolf clip, MOT16-09; 2026-10-17 retail and porch clips: shoppers on the shop floor 0 alerts, staff-only area, after-hours and night-porch rules alert). **Lab figures cover one clip each and are not benchmarks** |
 | Dataset library (`docs/datasets.md`): splits (validation = tuned on, test = independent, private), 14 Commons clips in `config/lab/videos.json` | 9 of 14 downloaded (Commons rate limit); **test clips unlabelled** |
 | Training workflow (`python -m sentinel.training`): error/correction collection, licence- and split-gated COCO export, consented local personalization, fine-tuning plan, model registry with hash, test-split promotion gate and rollback (`docs/training.md`) | Built and unit-tested. **No model trained; training needs owner approval** |
+| Sentinel Brain (optional, off by default; owner's request 2026-10-17): hardware-independent observation contracts and source policies, incremental routine memory (weekday/weekend × hour, half-life decay, aggregates only), identity evidence fusion (face × HMAC-signed paired-phone presence; routine never counts; grants nothing), explainable advisory incident assessments, memory layers in `brain_records` (retention, deletion, DPAPI owner text), Phase 2 contracts (questions, quick replies, replies, temporary expected visits, feedback/corrections, conversation, context, personalities), `/api/v1/brain`, `brain.*` SSE topics (`docs/brain.md`) | Built; unit and end-to-end tests through the real stack (`tests/test_sentinel_brain.py`); alerts proven unchanged with it on. **Synthetic data only; no real routine, owner replies or paired phone. No fence-climbing/peeking detection (needs pose + labelled footage); no liveness** |
 | Accounts/multi-user, mobile app, cloud relay, HTTPS deployment | Not started (see `ROADMAP.md`) |
 
 ## Repository map
@@ -137,6 +138,10 @@ src/sentinel/            the Sentinel brain (current product)
                          runner and report), bench (propeller-free hardware bench test CLI), accessories (removable accessory
                          profiles, compatibility evaluation, configuration-switch rules; stdlib), standoff (person standoff: where people
                          are reported, hover point held back, route and in-flight checks; stdlib)
+  brain/                 Sentinel Brain (optional, off by default, advisory; docs/brain.md): contracts (Observation, source policies, topics,
+                         recommended actions), routine (incremental baselines), identity_fusion + presence (paired phones), expectations
+                         (expected visits, declaration parser), reasoning (assess / assess_activity), questions, preferences, memory
+                         (short-term + brain_records layers), service (bus worker + owner actions) (all stdlib); routes (/api/v1/brain)
   identity/              household-member recognition (optional, off by default; docs/identity.md): settings, matching (statuses from
                          several observations), gallery (consent records + DPAPI-encrypted templates), monitor (recognition zones,
                          per-track evidence, cross-camera status), validate (all stdlib); faces (YuNet + SFace via OpenCV; edge),
@@ -197,6 +202,7 @@ docs/assistant.md              Sentinel AI Guide: modes, tools, confirmations, p
 docs/installation.md           Install tab: four paths, readiness levels, device registry and profiles, planner, drone-first
 docs/wilderness-guardian.md    Wilderness Guardian: five phases, datasets and licences, missing data, Phase 2 design, limits, camera tests
 docs/intelligence.md           rules and rule builder, rule testing, explanations, activity insights, investigation and feedback
+docs/brain.md                  Sentinel Brain: pipeline, source policies, memory layers, routine learning, identity evidence, reasoning, Phase 2 contracts
 docs/identity.md               household-member recognition (consent, statuses, privacy, rules, models, measurements, legal status) and the drone person standoff
 ROADMAP.md                     phased implementation roadmap
 sources.md                     license and reuse audit
@@ -283,7 +289,7 @@ Each camera runs a `CameraWorker` thread. The worker applies privacy masks, skip
 
 - Every new rule type, event type, or alert behaviour needs a unit test, and ideally a scenario in `config/scenarios/` with an assertion in `tests/test_sentinel_scenarios.py`. Tune rules with `replay` before touching thresholds in live config.
 - **Detection, tracking, or rule changes must be re-measured with `sentinel.bench` against the previous run, and the result recorded in the ROADMAP findings.** Never quote accuracy without naming the labeled footage behind it. Synthetic degradations and unlabeled clips never support accuracy claims.
-- Keep the core (`models`, `tracker`, `engine`, `correlation`, `incidents`, `store`, `health`, `supervisor`, `drone/manager`, `drone/ardupilot`, `drone/mission`, `drone/pairing`, `drone/observation`, `drone/standoff`, `companion/`, and `identity/` except `faces`, `service` and `routes`) free of OpenCV, numpy, and FastAPI imports.
+- Keep the core (`models`, `tracker`, `engine`, `correlation`, `incidents`, `store`, `health`, `supervisor`, `drone/manager`, `drone/ardupilot`, `drone/mission`, `drone/pairing`, `drone/observation`, `drone/standoff`, `companion/`, `brain/` except `routes`, and `identity/` except `faces`, `service` and `routes`) free of OpenCV, numpy, and FastAPI imports.
 - Drone changes that touch MAVLink, routes or failsafes need a SITL test in `tests/test_sentinel_drone_sitl.py` (run with SITL up) besides unit tests.
 - New config keys must be validated in `config.validate_config` and documented in `docs/architecture.md`.
 - API changes are additive under `/api/v1`. Breaking changes go to `/api/v2`. Update `docs/api.md`.
@@ -312,6 +318,8 @@ Each camera runs a `CameraWorker` thread. The worker applies privacy masks, skip
 **Household-member recognition and the drone person standoff are on `main` (2026-10-16, owner's decision).** Recognition is off by default (`identity.enabled`) and V1 behaviour is unchanged while it is off; the person standoff is a safety change and always applies.
 
 **AI Test Lab, dataset library and training workflow are on `main` (2026-10-17, owner's request):** evaluation tooling only; live behaviour unchanged.
+
+**Sentinel Brain is on `main` (2026-10-17, owner's request)**, off by default (`brain.enabled`) and advisory only: it never changes alerts, rules, config or devices, and a reply never enrolls anyone or grants lasting trust. Letting it influence notifications needs a separate owner decision after a real-camera pilot review.
 
 **Wilderness Guardian is on `main` (2026-10-16, owner's decision)** as an optional track. All of it is off by default (`guardian.enabled`, `guardian.species_classifier.enabled`). Guardian work may continue on `main` only if V1 behaviour stays unchanged while those switches are off.
 

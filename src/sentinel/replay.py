@@ -69,6 +69,7 @@ def run_scenario(
                 if offset % 1000 < step_ms:
                     runtime.housekeeping(now_ms)
             runtime.dispatcher.stop()
+            assessments = runtime.brain.export_assessments() if runtime.brain is not None else []
             incidents = runtime.store.list_incidents(limit=500)
             return {
                 "scenario": scenario.name,
@@ -77,6 +78,7 @@ def run_scenario(
                 "notifications": [notification.as_dict() for notification in notifications],
                 "site_tracks": [site.summary() for site in runtime.engine.site_tracks()],
                 "ambiguous_links": runtime.engine.correlator.ambiguous_count,
+                "assessments": assessments,  # Sentinel Brain, when brain.enabled
             }
         finally:
             runtime.close()

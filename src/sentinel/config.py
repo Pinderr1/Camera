@@ -254,6 +254,9 @@ def validate_config(config: dict[str, Any]) -> None:
     from .identity.validate import validate_identity
 
     validate_identity(config, {zone.get("id"): zone.get("type", "general") for camera in raw_cameras for zone in camera.get("zones", [])}, errors)
+    from .brain.settings import validate_brain
+
+    validate_brain(config, errors)
     _validate_drone_and_channels(config, errors)
 
     defaults = config.get("settings_defaults", {})
