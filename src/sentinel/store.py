@@ -796,4 +796,30 @@ class EventStore:
                     continue
                 path.unlink(missing_ok=True)
                 media += 1
-        return {"events": events, "incidents": incidents, "media_files": media}
+        evidence = self._purge_evidence(media_root, media_before_ms, protected_before_ms, protected)
+        return {"events": events, "incidents": incidents, "media_files": media, "evidence": evidence}
+
+    def _purge_evidence(self, media_root: Path, media_before_ms: int, protected_before_ms: int, protected: set[str]) -> int:
+        """Fingerprints follow their media: a row's path records camera, date,
+        time and incident, so it must not outlive the retention promise. Rows go
+        when their file is gone (retention or the disk-space guard) or older than
+        the media cutoff, except while their incident is protected. Nothing is
+        decided from missing files when the media folder itself is missing."""
+        root_present = media_root.exists()
+        try:
+            with self._lock:
+                rows = self._db.execute("SELECT path, recorded_ms FROM evidence").fetchall()
+            stale = [
+                row["path"] for row in rows
+                if (row["recorded_ms"] < media_before_ms and (row["path"] not in protected or row["recorded_ms"] < protected_before_ms))
+                or (root_present and not (media_root / row["path"]).is_file())
+            ]
+            removed = 0
+            with self._lock, self._db:
+                for start in range(0, len(stale), 500):
+                    chunk = stale[start:start + 500]
+                    removed += self._db.execute(f"DELETE FROM evidence WHERE path IN ({','.join('?' * len(chunk))})", chunk).rowcount
+            return removed
+        except sqlite3.Error as error:
+            log.error("retention purge of evidence fingerprints failed: %s", error)
+            return 0

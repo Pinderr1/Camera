@@ -67,6 +67,28 @@ class SupervisorProcessTests(unittest.TestCase):
         self.assertEqual(self.run_supervisor(EXIT_CONFIG), EXIT_CONFIG)
         self.assertEqual([kind for kind, _ in self.events], ["started", "config_error"])
 
+    def test_a_briefly_locked_stop_file_does_not_crash_the_supervisor(self):
+        from unittest import mock
+
+        from sentinel.daemon import clear_stop
+
+        request_stop(self.directory.name)
+        real_unlink = Path.unlink
+        calls = {"n": 0}
+
+        def locked_twice(path, missing_ok=False):
+            calls["n"] += 1
+            if calls["n"] <= 2:
+                raise PermissionError(32, "being used by another process")
+            return real_unlink(path, missing_ok=missing_ok)
+
+        with mock.patch.object(Path, "unlink", locked_twice):
+            self.assertTrue(clear_stop(self.directory.name, wait_s=0.01), "retried until the scanner let go")
+        self.assertFalse((Path(self.directory.name) / "control" / "stop").exists())
+        request_stop(self.directory.name)
+        with mock.patch.object(Path, "unlink", side_effect=PermissionError(32, "locked")):
+            self.assertFalse(clear_stop(self.directory.name, attempts=3, wait_s=0.01), "gives up without raising")
+
     def test_clean_exit_ends_supervision(self):
         self.assertEqual(self.run_supervisor(0), 0)
         self.assertEqual([kind for kind, _ in self.events], ["started", "exited"])

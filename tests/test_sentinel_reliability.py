@@ -601,6 +601,136 @@ class RestartAndRecoveryTests(ServiceCase):
         self.assertIn("Sentinel repaired its configuration", self.titles())
 
 
+CRASHING_CHILD = """
+import sys, threading, time
+sys.path.insert(0, {src!r})
+from sentinel import daemon
+daemon.configure_logging({storage!r})
+daemon.install_crash_capture({storage!r})
+thread = threading.Thread(target=lambda: 1 / 0, name="worker-x")
+thread.start(); thread.join()
+raise RuntimeError("main thread boom")
+"""
+
+NATIVE_CRASH_CHILD = """
+import ctypes, faulthandler, sys
+sys.path.insert(0, {src!r})
+from sentinel import daemon
+if sys.platform == "win32":
+    ctypes.windll.kernel32.SetErrorMode(0x0002)  # no Windows Error Reporting dialog
+daemon.install_crash_capture({storage!r})
+faulthandler._sigsegv()
+"""
+
+
+class CrashCaptureTests(unittest.TestCase):
+    """Audit B03: a crash must leave its cause in the logs, also without a console."""
+
+    def setUp(self):
+        self.directory = tempfile.TemporaryDirectory()
+        self.storage = Path(self.directory.name) / "store"
+        self.src = str(Path(__file__).resolve().parents[1] / "src")
+
+    def tearDown(self):
+        self.directory.cleanup()
+
+    def child(self, template):
+        return [sys.executable, "-c", template.format(src=self.src, storage=str(self.storage))]
+
+    def test_uncaught_exceptions_in_any_thread_reach_the_log_file(self):
+        result = subprocess.run(self.child(CRASHING_CHILD), capture_output=True, text=True, timeout=60)
+        self.assertNotEqual(result.returncode, 0)
+        log_text = (self.storage / "logs" / "sentinel.log").read_text(encoding="utf-8")
+        self.assertIn("uncaught exception in thread worker-x", log_text)
+        self.assertIn("ZeroDivisionError", log_text)
+        self.assertIn("uncaught exception: Sentinel is exiting", log_text)
+        self.assertIn("RuntimeError: main thread boom", log_text)
+
+    def test_supervisor_copies_the_childs_last_output_into_the_crash_entry(self):
+        from sentinel.daemon import request_stop, supervise
+
+        events = []
+        threading_timer = __import__("threading").Timer(8.0, request_stop, args=(self.storage,))
+        threading_timer.start()
+        try:
+            supervise(self.child(CRASHING_CHILD), self.storage, on_event=lambda kind, data: events.append((kind, data)) or (
+                kind == "crashed" and request_stop(self.storage)), poll_s=0.05, backoff_initial_s=0.1, capture_output=True)
+        finally:
+            threading_timer.cancel()
+        crashed = [data for kind, data in events if kind == "crashed"]
+        self.assertTrue(crashed, "the child crashed")
+        self.assertIn("RuntimeError: main thread boom", crashed[0]["last_output"])
+        output = (self.storage / "logs" / "child-output.log").read_text(encoding="utf-8")
+        self.assertIn("main thread boom", output)
+        self.assertNotIn(" INFO ", output, "ordinary log lines stay in sentinel.log, not in the captured output")
+
+    def test_native_fault_is_recorded(self):
+        from sentinel.daemon import request_stop, supervise
+
+        events = []
+        supervise(self.child(NATIVE_CRASH_CHILD), self.storage, on_event=lambda kind, data: events.append((kind, data)) or (
+            kind == "crashed" and request_stop(self.storage)), poll_s=0.05, backoff_initial_s=0.1, capture_output=False)
+        crashed = [data for kind, data in events if kind == "crashed"]
+        self.assertTrue(crashed, "the child crashed")
+        self.assertIn("fatal", crashed[0]["last_output"].lower(), "faulthandler names the fault (wording differs on Windows)")
+        self.assertIn("fatal", (self.storage / "logs" / "faults.log").read_text(encoding="utf-8").lower())
+
+
+class OutageWordingTests(ServiceCase):
+    """Audit B04/B05: storage failures name their cause and do not claim coverage was lost."""
+
+    def test_empty_recording_error_is_named_and_storage_outage_says_what_is_missing(self):
+        with mock.patch("sentinel.recorder.ClipRecorder.add_frame", side_effect=OSError()):
+            service = self.service(site_config(self.directory.name))
+            wait_for(lambda: service.runtime.health.components.get("storage", {}).get("state") == "degraded")
+            self.assertTrue(service.runtime.health.components["storage"]["detail"].endswith(": OSError"))
+            notification = wait_for(lambda: next((n for n in self.notifications if n["title"] == "Recording storage needs attention"), None))
+        self.assertIn("clips and snapshots may be missing", notification["message"])
+        self.assertNotIn("cannot detect activity", notification["message"])
+        self.assertEqual(self.state(service), "monitoring")
+
+    def test_consequence_lines_per_kind_of_outage(self):
+        from sentinel.health import CAMERA_CONSEQUENCE, COMPONENT_CONSEQUENCES, OTHER_COMPONENT_CONSEQUENCE, outage_consequences
+
+        Outage = namedtuple("Outage", "scope")
+        self.assertEqual(outage_consequences([Outage("camera")], []), [CAMERA_CONSEQUENCE])
+        self.assertEqual(outage_consequences([Outage("camera")], [Outage("storage"), Outage("storage")]),
+                         [CAMERA_CONSEQUENCE, COMPONENT_CONSEQUENCES["storage"]])
+        self.assertEqual(outage_consequences([], [Outage("database")]), [COMPONENT_CONSEQUENCES["database"]])
+        self.assertEqual(outage_consequences([], [Outage("animal_detector:cam_a")]), [OTHER_COMPONENT_CONSEQUENCE])
+        for line in COMPONENT_CONSEQUENCES.values():
+            self.assertNotEqual(line, CAMERA_CONSEQUENCE)
+
+
+class EvidenceRetentionTests(ServiceCase):
+    """Audit B06: evidence fingerprints do not outlive the media they describe."""
+
+    def test_purge_removes_fingerprints_of_deleted_and_expired_media(self):
+        import os
+
+        service = self.service(site_config(self.directory.name), start_cameras=False)
+        store, media = service.runtime.store, service.runtime.media_root
+        now_ms = int(time.time() * 1000)
+        month_ago = now_ms - 30 * 86_400_000
+        for name in ("fresh.mp4", "old.mp4", "kept.mp4"):
+            path = media / "clips" / name
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_bytes(b"x")
+        old = time.time() - 30 * 86400
+        os.utime(media / "clips" / "old.mp4", (old, old))
+        os.utime(media / "clips" / "kept.mp4", (old, old))
+        for name in ("fresh.mp4", "old.mp4", "kept.mp4", "gone.mp4"):
+            store.record_evidence(f"clips/{name}", "0" * 64, 1)
+        store._write("UPDATE evidence SET recorded_ms = ? WHERE path IN ('clips/old.mp4', 'clips/kept.mp4')", (month_ago,))
+        store.upsert_incident(Incident("inc_kept", month_ago, month_ago, "high", "Person entered Yard", status="closed",
+                                       clip_paths=["clips/kept.mp4"], protected=True))
+        result = store.purge(events_before_ms=now_ms - 7 * 86_400_000, media_before_ms=now_ms - 7 * 86_400_000, media_root=media,
+                             protected_before_ms=now_ms - 90 * 86_400_000)
+        remaining = set(store.evidence_hashes(["clips/fresh.mp4", "clips/old.mp4", "clips/kept.mp4", "clips/gone.mp4"]))
+        self.assertEqual(remaining, {"clips/fresh.mp4", "clips/kept.mp4"}, "expired and missing files lose their fingerprint; protected keep it")
+        self.assertEqual(result["evidence"], 2)
+
+
 @unittest.skipIf(TestClient is None, "fastapi/httpx not installed")
 class SystemApiTests(ServiceCase):
     TOKEN = "reliability-token"

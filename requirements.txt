@@ -18,6 +18,9 @@ fastapi>=0.110
 uvicorn>=0.29
 # Test client for API tests.
 httpx>=0.27
+# CA bundle used by httpx (DeepSeek/Anthropic providers, Expo push). 2026.10.18 drops the
+# compromised emSign intermediates (GHSA-6q48-6c7w-9gw2).
+certifi>=2026.10.18
 # Optional AI provider for Sentinel AI Guide (off unless assistant.provider is "anthropic").
 anthropic>=1.13
 # Browser UI tests (optional; skipped if missing). Uses the installed Microsoft Edge.

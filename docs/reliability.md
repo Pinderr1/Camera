@@ -111,6 +111,12 @@ Write failures are contained too. A clip or snapshot that cannot be written (dis
 
 **Logs** rotate by size: `<storage>/logs/sentinel.log` (server) and `supervisor.log` (process supervisor), `logging.max_mb` (10) × `logging.backups` (5) each.
 
+**Crash causes are kept** (audit B03), also under `pythonw`, which has no console. The server logs any uncaught exception, in the main thread or any other, to `sentinel.log` with its traceback, and native faults (for example a DirectML crash) go to `logs/faults.log` through `faulthandler`. When the supervisor has no console, it captures the server's stderr in `logs/child-output.log` (rotated to `.1` past 5 MB at a restart). Ordinary log lines then stay out of that file. Each "Sentinel crashed" entry in `supervisor.log` ends with the last lines `faults.log` and `child-output.log` gained during that run.
+
+**Evidence fingerprints follow their media** (audit B06): the retention purge removes a fingerprint row when its file is gone or past the media cutoff, except for protected incidents.
+
+**Component outage notifications say what is actually missing** (audit B05). Only camera outages say detection is lost. A storage fault says detection and alerts continue but clips and snapshots may be missing, a database fault says alerts still go out but history may be missing, and so on (`health.COMPONENT_CONSEQUENCES`).
+
 ## Backups and recovery (`backup.py`)
 
 A backup is a zip in `<storage>/backups/` with a `manifest.json` (SHA-256 per file) and:

@@ -21,7 +21,9 @@ History: the repo started as CameraAI, a senior night-safety monitor (`src/senio
 - The working tree may hold the owner's uncommitted changes to unrelated files (legacy configs, labels, data). Never commit, stash, reset, or discard them unless asked. Stage only the files your change touches.
 - Commit and push only when asked.
 
-## Current status (October 2026)
+## Current status (December 2026)
+
+**Built in simulation; physically verified: nothing yet.** No real camera, recorder, phone, service install or aircraft has been tested. Audits and repairs: `docs/audit-2026-10-17.md` (F01–F17), `docs/audit-2026-10-27.md` (A01–A08), `docs/audit-2026-12-11.md` (B01–B08); status per finding in `ROADMAP.md`. Drone market and regulation notes: `docs/drone-market-2026-12.md`.
 
 | Area | Status |
 | --- | --- |
@@ -264,7 +266,7 @@ bash scripts/bench_detectors.sh bench_runs/detectors       # detector comparison
 python -m sentinel.bench compare bench_runs/detectors/*    # comparison table across runs
 ```
 
-Install dependencies with `pip install -r requirements.txt`. The engine, tracker, correlator, incidents, store, and drone manager use only the standard library. OpenCV, MediaPipe, FastAPI, and paho are needed only by the I/O edges. Keep it that way so the core stays testable anywhere.
+Install dependencies with `pip install -r requirements.txt` (supported ranges), or `pip install -r requirements.lock.txt` for the exact tested Windows environment; regenerate the lock after an upgrade once the full suite passes. The engine, tracker, correlator, incidents, store, and drone manager use only the standard library. OpenCV, MediaPipe, FastAPI, and paho are needed only by the I/O edges. Keep it that way so the core stays testable anywhere.
 
 ## Architecture in one paragraph
 

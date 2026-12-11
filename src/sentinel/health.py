@@ -403,7 +403,7 @@ class HealthMonitor:
         else:
             title = f"{COMPONENT_LABELS.get(components[0].scope, components[0].scope)} needs attention" if len(components) == 1 else "Sentinel needs attention"
         severity = "high" if any("failed" in outage.states for outage in cameras) else "medium"
-        if self.announce(title, lines + ["Sentinel cannot detect activity where coverage is lost."], severity, now_ms,
+        if self.announce(title, lines + outage_consequences(cameras, components), severity, now_ms,
                       due[0].outage_id, tuple(outage.camera_id for outage in cameras)):
             for outage in due:
                 outage.notified = True
@@ -425,6 +425,31 @@ class HealthMonitor:
             priority={"info": 2, "low": 3, "medium": 4, "high": 5}[severity], camera_ids=camera_ids, timestamp_ms=now_ms, kind="health",
         ))
         return True
+
+
+CAMERA_CONSEQUENCE = "Sentinel cannot detect activity where coverage is lost."
+# What each component outage actually takes away (boundary 10 cuts both ways:
+# never claim coverage that is missing, never claim coverage is lost when it is not).
+COMPONENT_CONSEQUENCES = {
+    "storage": "Detection and alerts continue, but clips and snapshots may be missing for this period.",
+    "database": "Alerts still go out, but events from this period may be missing from the history.",
+    "notifications": "Some notifications may not have reached you.",
+    "process": "Sentinel may not be detecting activity until it restarts.",
+    "service": "Sentinel was not monitoring while the service was down.",
+    "drone_link": "Camera monitoring continues; the drone's status cannot be confirmed.",
+    "guardian": "Person and vehicle detection continue; wildlife movement analysis is not running.",
+}
+OTHER_COMPONENT_CONSEQUENCE = "See System health on the dashboard for what is affected."
+
+
+def outage_consequences(cameras: list, components: list) -> list[str]:
+    """Closing lines of an outage notification: one per kind of loss, cameras first."""
+    lines = [CAMERA_CONSEQUENCE] if cameras else []
+    for outage in components:
+        line = COMPONENT_CONSEQUENCES.get(outage.scope.split(":", 1)[0], OTHER_COMPONENT_CONSEQUENCE)
+        if line not in lines:
+            lines.append(line)
+    return lines
 
 
 def _clock(ms: int) -> str:

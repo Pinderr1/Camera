@@ -1,6 +1,19 @@
 # Sentinel roadmap
 
-Last updated: 2026-10-27. Priority: **a working security brain on real cameras before any drone hardware.** Sentinel runs unattended with honest coverage reporting and self-recovery (Phase 0.9), and its rules are now testable and its incidents explained (Phase 0.10); the next proof is days of continuous operation on real cameras. The detector upgrade raised MOT16-09 person recall from 28% to 74% at 95% precision. The next bottlenecks are crowded and occluded scenes, video decode cost, and the lack of labeled footage from real residential cameras.
+Last updated: 2026-12-11. Priority: **a working security brain on real cameras before any drone hardware.** Sentinel runs unattended with honest coverage reporting and self-recovery (Phase 0.9), and its rules are now testable and its incidents explained (Phase 0.10); the next proof is days of continuous operation on real cameras. The detector upgrade raised MOT16-09 person recall from 28% to 74% at 95% precision. The next bottlenecks are crowded and occluded scenes, video decode cost, and the lack of labeled footage from real residential cameras.
+
+## Audit 2026-12-11: soak readiness (`docs/audit-2026-12-11.md`)
+
+Built in simulation; **physically verified: nothing yet.** The next gate is still the real recorder and Phase 1, not more software.
+
+- **B01:** the A01–A08 repairs, regressions and October audit reports are committed and `main` is pushed.
+- **B02:** `certifi` 2026.11.20 (compromised emSign intermediates removed), `opentelemetry-api` 1.46.1, `pillow` 13.0.0. `requirements.txt` sets a `certifi` floor, and `requirements.lock.txt` holds the tested environment. Mobile production advisories are down from 13 to 3 moderate (`minimatch` in the Expo toolchain needs a breaking Expo upgrade).
+- **B03:** crash causes are recorded (uncaught exceptions in any thread, native faults to `logs/faults.log`, the child's stderr captured when there is no console, last lines in the "crashed" entry). Tested with a forced exception and a forced native fault.
+- **B04:** recording failures with an empty message name the exception type, and the first one is logged with its traceback.
+- **B05:** component outage notifications close with what is actually missing; only camera outages say detection is lost.
+- **B06:** the retention purge removes evidence fingerprints of deleted or expired media (protected incidents excepted).
+- **B07:** the troubleshooter browser test waits up to 30 s for the "cameras added" toast and the camera list, since adding persists config and starts workers. A second flaky test, the ONVIF redirect check in `test_sentinel_setup`, failed once in a full run and once in 5 runs alone. Its fake server answered without reading the request, and Windows then reset the connection. It now reads the request first: 15 of 15 runs pass. A third full run found a real supervisor race: on Windows the stop-request file can be briefly locked (a virus scanner, or the writer still closing it), and deleting it raised `PermissionError`. The supervisor crashed on a requested stop, and a service manager would read that as a failure and restart Sentinel. `daemon.clear_stop` now retries for up to 2 s and never raises.
+- **B08:** CLAUDE.md, this roadmap and `docs/reliability.md` updated.
 
 ## Audit repairs (2026-10-27)
 

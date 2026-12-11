@@ -652,6 +652,9 @@ class LiveCategoryTests(unittest.TestCase):
 
 class _Redirecting(BaseHTTPRequestHandler):
     def do_POST(self):
+        # Read the request first: closing with unread data makes Windows send a TCP reset,
+        # which the client can see before the 302 ("unreachable" instead of "redirect_refused").
+        self.rfile.read(int(self.headers.get("Content-Length") or 0))
         self.send_response(302)
         self.send_header("Location", "http://8.8.8.8/onvif/device_service")
         self.end_headers()

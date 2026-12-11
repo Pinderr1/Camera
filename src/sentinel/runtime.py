@@ -671,11 +671,12 @@ class SentinelRuntime:
         """Clip or snapshot write failed (disk full, permissions): detection and
         alerts continue; the storage component is reported degraded."""
         now_ms = int(time.time() * 1000)
+        reason = str(error) or type(error).__name__  # some exceptions have an empty message
         if now_ms - self._recording_error_ms > 60_000:
-            log.error("recording failed on %s: %s", camera_id, error)
+            log.error("recording failed on %s: %s", camera_id, reason, exc_info=(type(error), error, error.__traceback__))
         self._recording_error_ms = now_ms
         with self._lock:
-            self.health.set_component("storage", "degraded", f"recording failed on {self._camera_name(camera_id)}: {str(error)[:160]}", now_ms)
+            self.health.set_component("storage", "degraded", f"recording failed on {self._camera_name(camera_id)}: {reason[:160]}", now_ms)
 
     def apply_storage_status(self, status: dict[str, Any], now_ms: int | None = None) -> None:
         """From the service's StorageGuard: pause or resume recording and report it."""

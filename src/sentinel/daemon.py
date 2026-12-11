@@ -202,11 +202,33 @@ def stop_requested(storage_dir: str | Path) -> bool:
     return _stop_file(storage_dir).exists()
 
 
-def clear_stop(storage_dir: str | Path) -> None:
-    _stop_file(storage_dir).unlink(missing_ok=True)
+def clear_stop(storage_dir: str | Path, *, attempts: int = 20, wait_s: float = 0.1) -> bool:
+    """Remove the stop request. On Windows a file that is still being written,
+    or that a virus scanner opened right after it was created, cannot be deleted
+    for a moment: retry briefly, and never let that crash the supervisor (a
+    crash on stop looks like a failure to the service manager, which restarts)."""
+    path = _stop_file(storage_dir)
+    for attempt in range(attempts):
+        try:
+            path.unlink(missing_ok=True)
+            return True
+        except PermissionError:
+            if attempt + 1 < attempts:
+                time.sleep(wait_s)
+    log.warning("could not remove the stop request %s; it is removed at the next start", path)
+    return False
 
 
 # ---- logging -------------------------------------------------------------------
+
+
+NO_CONSOLE_LOG = "SENTINEL_NO_CONSOLE_LOG"  # set by the supervisor when it captures the child's stderr to a file
+
+
+def console_logging() -> bool:
+    """Log to stderr only when it is a console: not under pythonw, and not when
+    the supervisor captures stderr (the log file already has every line)."""
+    return sys.stderr is not None and not os.environ.get(NO_CONSOLE_LOG)
 
 
 def configure_logging(storage_dir: str | Path, settings: dict[str, Any] | None = None, *, filename: str = "sentinel.log") -> Path:
@@ -224,11 +246,71 @@ def configure_logging(storage_dir: str | Path, settings: dict[str, Any] | None =
         )
         handler.setFormatter(formatter)
         root.addHandler(handler)
-    if sys.stderr is not None and not any(type(handler) is logging.StreamHandler for handler in root.handlers):
+    if console_logging() and not any(type(handler) is logging.StreamHandler for handler in root.handlers):
         console = logging.StreamHandler()
         console.setFormatter(formatter)
         root.addHandler(console)
     return path
+
+
+_fault_file = None  # kept open for the life of the process: faulthandler writes to its descriptor
+
+
+def install_crash_capture(storage_dir: str | Path) -> Path:
+    """Leave the cause of a crash behind even without a console (pythonw has no
+    stderr): native faults (e.g. a DirectML crash) go to `<storage>/logs/faults.log`
+    through faulthandler, and uncaught exceptions in any thread are logged with
+    their traceback before the default handling runs."""
+    global _fault_file
+    import faulthandler
+
+    path = Path(storage_dir) / "logs" / "faults.log"
+    path.parent.mkdir(parents=True, exist_ok=True)
+    if _fault_file is None:
+        _fault_file = open(path, "a", encoding="utf-8")  # noqa: SIM115
+        faulthandler.enable(_fault_file, all_threads=True)
+
+    previous_hook = sys.excepthook
+    previous_thread_hook = threading.excepthook
+
+    def log_uncaught(kind, value, traceback):
+        if not issubclass(kind, KeyboardInterrupt):
+            log.critical("uncaught exception: Sentinel is exiting", exc_info=(kind, value, traceback))
+        if previous_hook is not None and sys.stderr is not None:
+            previous_hook(kind, value, traceback)
+
+    def log_thread_uncaught(args):
+        if args.exc_type is not SystemExit:
+            name = args.thread.name if args.thread else "unknown"
+            log.critical("uncaught exception in thread %s", name, exc_info=(args.exc_type, args.exc_value, args.exc_traceback))
+        if previous_thread_hook is not None and sys.stderr is not None:
+            previous_thread_hook(args)
+
+    if getattr(sys.excepthook, "__name__", "") != "log_uncaught":
+        sys.excepthook = log_uncaught
+        threading.excepthook = log_thread_uncaught
+    return path
+
+
+def _tail_since(path: Path, offset: int, *, max_bytes: int = 8192, max_lines: int = 25) -> str:
+    """The last lines written to `path` after `offset` (empty if none or unreadable)."""
+    try:
+        size = path.stat().st_size
+        if size <= offset:
+            return ""
+        with open(path, "rb") as handle:
+            handle.seek(max(offset, size - max_bytes))
+            text = handle.read().decode("utf-8", errors="replace")
+    except OSError:
+        return ""
+    return "\n".join(text.strip().splitlines()[-max_lines:])
+
+
+def _size(path: Path) -> int:
+    try:
+        return path.stat().st_size
+    except OSError:
+        return 0
 
 
 def load_env_file(path: str | Path) -> dict[str, str]:
@@ -260,19 +342,47 @@ def supervise(
     stop_timeout_s: float = 45.0,
     poll_s: float = 0.5,
     on_event: Callable[[str, dict[str, Any]], None] | None = None,
+    capture_output: bool | None = None,
+    output_max_bytes: int = 5 * 2**20,
 ) -> int:
     """Run `command` and restart it when it crashes: exponential backoff, at most
     `max_restarts` per `window_s`, then one trial per `cooldown_s` (no endless
     tight loop). A clean exit (0), a stop request, or a configuration error
-    (exit 78) ends supervision."""
+    (exit 78) ends supervision.
+
+    So a crash leaves its cause behind, the child's stderr goes to
+    `<storage>/logs/child-output.log` when there is no console to show it
+    (`capture_output` None = only then), and the last lines it and
+    `faults.log` gained during the run are copied into the crash entry."""
     storage_dir = Path(storage_dir)
     clear_stop(storage_dir)
     restarts: list[float] = []
     emit = on_event or (lambda kind, data: None)
     flags = getattr(subprocess, "CREATE_NO_WINDOW", 0) if sys.platform == "win32" and sys.stderr is None else 0
+    capture = sys.stderr is None if capture_output is None else capture_output
+    logs = storage_dir / "logs"
+    output_path, faults_path = logs / "child-output.log", logs / "faults.log"
     while True:
         started = time.monotonic()
-        child = subprocess.Popen(command, env=env, creationflags=flags)
+        output = None
+        if capture:
+            logs.mkdir(parents=True, exist_ok=True)
+            if _size(output_path) > output_max_bytes:
+                try:
+                    os.replace(output_path, output_path.with_name(output_path.name + ".1"))
+                except OSError as error:  # e.g. held open by a scanner: keep appending rather than stop supervising
+                    log.warning("could not rotate %s: %s", output_path.name, error)
+            try:
+                output = open(output_path, "ab")  # noqa: SIM115
+            except OSError as error:
+                log.warning("cannot capture Sentinel's error output (%s); crash causes will be in sentinel.log only", error)
+        offsets = {path: _size(path) for path in (faults_path, output_path)}
+        try:
+            child_env = (dict(os.environ if env is None else env) | {NO_CONSOLE_LOG: "1"}) if capture else env
+            child = subprocess.Popen(command, env=child_env, creationflags=flags, stderr=output)
+        finally:
+            if output is not None:
+                output.close()  # the child holds its own handle
         emit("started", {"pid": child.pid})
         log.info("started Sentinel (pid %d)", child.pid)
         code = _wait(child, storage_dir, stop_timeout_s, poll_s)
@@ -290,14 +400,16 @@ def supervise(
             return code
         now = time.monotonic()
         restarts = [at for at in restarts if now - at <= window_s] + [now]
+        last_output = "\n".join(text for text in (_tail_since(path, offset) for path, offset in offsets.items()) if text)
+        cause = f"\nLast output before the crash:\n{last_output}" if last_output else " (no error output; see sentinel.log)"
         if len(restarts) > max_restarts:
             delay = cooldown_s
-            log.error("Sentinel crashed (exit %s), %d restarts within %.0f min; next attempt in %.0f min",
-                      code, len(restarts) - 1, window_s / 60, delay / 60)
+            log.error("Sentinel crashed (exit %s), %d restarts within %.0f min; next attempt in %.0f min%s",
+                      code, len(restarts) - 1, window_s / 60, delay / 60, cause)
         else:
             delay = min(backoff_initial_s * 2 ** (len(restarts) - 1), backoff_max_s)
-            log.error("Sentinel crashed (exit %s) after %.0f s; restarting in %g s", code, now - started, delay)
-        emit("crashed", {"code": code, "restart_in_s": delay})
+            log.error("Sentinel crashed (exit %s) after %.0f s; restarting in %g s%s", code, now - started, delay, cause)
+        emit("crashed", {"code": code, "restart_in_s": delay, "last_output": last_output})
         deadline = time.monotonic() + delay
         while time.monotonic() < deadline:
             if stop_requested(storage_dir):

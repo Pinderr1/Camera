@@ -40,6 +40,7 @@ def serve(args: argparse.Namespace) -> None:
     config = load_config(args.config, resolve_secrets=False)  # placeholders are resolved by the service, never persisted
     storage_dir = _storage_dir(config)
     daemon.configure_logging(storage_dir, config.get("logging"))
+    daemon.install_crash_capture(storage_dir)
     host = args.host or config.get("api", {}).get("host", "127.0.0.1")
     port = args.port or int(config.get("api", {}).get("port", 8080))
     token = os.environ.get("SENTINEL_API_TOKEN", "")
@@ -236,7 +237,7 @@ def validate(args: argparse.Namespace) -> None:
 
 
 def main() -> None:
-    if sys.stderr is not None:  # pythonw (background task) has no console; logs then go to <storage>/logs only
+    if sys.stderr is not None and not os.environ.get("SENTINEL_NO_CONSOLE_LOG"):  # pythonw or captured stderr: logs go to <storage>/logs only
         logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s: %(message)s")
     parser =argparse.ArgumentParser(prog="sentinel", description="Sentinel property security brain")
     commands = parser.add_subparsers(dest="command", required=True)

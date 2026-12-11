@@ -128,8 +128,10 @@ class TroubleshooterUiTests(unittest.TestCase):
         page.fill('[data-channel-name="1"]', "Front door")
         before = len(self.service.site.config["cameras"])
         page.click("#ts-add-channels")
-        expect(page.locator("#toasts")).to_contain_text("2 camera(s) added")
-        expect(page.locator("#setup-camera-list")).to_contain_text("Front door")
+        # Adding persists the config and starts two workers: under full-suite load this can take
+        # longer than Playwright's 5 s default (audit B07). The toast stays 8 s once shown.
+        expect(page.locator("#toasts")).to_contain_text("2 camera(s) added", timeout=30_000)
+        expect(page.locator("#setup-camera-list")).to_contain_text("Front door", timeout=30_000)
         cameras = self.service.site.config["cameras"]
         self.assertEqual(len(cameras), before + 2)
         self.assertEqual(cameras[-2]["source"]["channel"], 1)
