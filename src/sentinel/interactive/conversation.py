@@ -96,12 +96,16 @@ class GuardianChat:
         return record
 
     def _save_context(self, device_id: str, context: dict[str, Any]) -> None:
+        if self.ix._stopping.is_set():
+            return
         context["updated_ms"] = _now()
         self.runtime.store.put_brain_record(f"ctx_{device_id}", "app_context", device_id, context["updated_ms"], context)
 
     # ---- entry point ----------------------------------------------------------------------
 
     def respond(self, text: str, device: dict[str, Any]) -> dict[str, Any]:
+        if self.ix._stopping.is_set():
+            raise ValueError("the phone service stopped; reconnect before sending another message")
         text = str(text or "").strip()[:1000]
         if not text:
             raise ValueError("message is empty")
@@ -112,6 +116,8 @@ class GuardianChat:
         note = ""
         if reply is None and getattr(self.ix, "ai", None) is not None:
             reply, note = self.ix.ai.respond(text, words, context, actor, device["device_id"])
+        if self.ix._stopping.is_set():
+            raise ValueError("the phone service stopped; reconnect before sending another message")
         if reply is None:
             reply = self._dispatch(text, words, context, actor)
         reply.setdefault("source", "local")

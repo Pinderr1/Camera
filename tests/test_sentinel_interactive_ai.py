@@ -86,7 +86,7 @@ class AICase(AppCase):
         self.runtime.update_settings({"arm_mode": "away"}, "test")
         self.runtime.brain.update_preferences({"quiet_hours": None}, "test")
         app = FastAPI()
-        add_routes(app, self.service, lambda: "owner", push_send=self.pushed.append, ai_provider=self.provider)
+        add_routes(app, self.service, lambda: "owner", push_send=self.capture_push, ai_provider=self.provider)
         self.holder = app.state.interactive
         self.client = TestClient(app)
         self.headers = self.pair()

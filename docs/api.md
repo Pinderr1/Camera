@@ -41,7 +41,7 @@ The dashboard and any future mobile app share this one API. Interactive OpenAPI 
 | GET | `/api/v1/insights?days=` | Activity statistics, changes, unusual observations (information only) and suggestions; see [intelligence.md](./intelligence.md) |
 | POST | `/api/v1/incidents/{id}/protect` | `{"protected": true\|false}`. Protected recordings skip disk-space purges and use `retention_days.protected` |
 | GET | `/api/v1/media/{path}` | Clips and snapshots referenced by events and incidents |
-| GET / PATCH | `/api/v1/settings` | `arm_mode` (`disarmed\|home\|away`), `sensitivity` (`low\|normal\|high`), `notifications_enabled` |
+| GET / PATCH | `/api/v1/settings` | `arm_mode` (`disarmed\|home\|away`), `sensitivity` (`low\|normal\|high`), `notifications_enabled`. A save failure returns 503 with saved and running settings unchanged. The push switch applies to every channel, including Expo and phone-local notifications. |
 | GET | `/api/v1/audit` | Operator and system actions |
 | GET | `/api/v1/stream` | Server-sent events: `event`, `incident`, `notification`, `settings`, `drone`, `drone_inspection` (an inspection finished), `config`, `health` (the coverage object, on every health transition) |
 | GET | `/api/v1/drone` | Primary drone: `drone_id`, `adapter`, `physical`, `mode` (`propose`: the pilot flies exported routes; `command`: simulators only) and `mode_reason`, `telemetry` (including flight mode, landed state, EKF, pre-arm, HDOP, wind, gimbal angle, recent FC messages), `flight_state`, `safety_state`, `preflight_blockers`, `readiness`, `parameter_audit`, `conditions`, `advisories`, `companion`, `video`, `flight` (open flight), `maintenance`, `requests` (each with `aircraft` and, once approved, `flight_estimate`), `geofence`, `safe_transit_altitude_m`, `home`, `model` (`id`, `name`, `tier`, `status`, `camera`, `capabilities`, `options`, `limitations`, `label`), `health` (`state` ok/info/warn/critical, `conditions` [{`id`, `severity`, `text`, `evidence`}] for stale, implausible or alarming telemetry, `return_home_possible` and why, battery `drain` against the model estimate), `records_ok` (false after a record write failed), `journey` (see `/drone/journey`). Telemetry adds per-signal times (`gps_ms`, `battery_ms`, `gimbal_ms`, `ekf_ms`), rejected and jumping positions, `fc_reboots`, `link_signed`, `link_delay_ms`, `battery_state`, `fence_breach`, `other_vehicles`. `video` adds `stream_check` and the states `unverified`, `ready`, `unreachable`, `frozen`, `blank`, `no_video` |
@@ -281,6 +281,8 @@ Recorded clips through Sentinel's real AI (docs/test-lab.md). All endpoints need
 
 ## Interactive Guardian app
 
+The additive `payload.notify: false` field in `/sync` keeps an item visible without generating a phone-local notification. Sync sets it for old items too while the global push switch is off. Voice/push-token updates that lose a race with revocation return 401; they cannot restore the deleted device. Alert-setting persistence failures return 503 with arm mode and sensitivity unchanged.
+
 Optional, off by default (`interactive.enabled`, which needs `brain.enabled`). While it is off, every route answers 409. See [interactive.md](interactive.md).
 
 The first three routes use the hub's normal authentication (the owner on the hub). `pair` needs only a valid one-time code. Every other route needs `Authorization: Bearer <device token>` from pairing, and answers 401 for an unknown or revoked phone. A phone token is not the hub token: it works only here.
@@ -289,13 +291,13 @@ The first three routes use the hub's normal authentication (the owner on the hub
 | --- | --- | --- |
 | POST | `/api/v1/app/pairing-codes` | Hub auth. Returns `{"code": "ABCD-EFGH", "expires_ms"}`: one use, `pairing_code_minutes` |
 | GET / DELETE | `/api/v1/app/devices`, `/api/v1/app/devices/{id}` | Hub auth. Paired phones (`device_id`, `name`, `platform`, `paired_ms`, `last_seen_ms`, `push_enabled`); DELETE revokes at once |
-| GET | `/api/v1/app/status` | Hub auth. `enabled`, `devices`, `outbox_head`, `push` (provider, content, sent, failed), `dropped`, `errors` |
+| GET | `/api/v1/app/status` | Hub auth. `enabled`, `devices`, `outbox_head`, `push` (provider, content, submitted, sent/accepted, provider_received, pending_receipts, failed, last_error, delivery: `unconfirmed`), `dropped`, `errors`. Accepted tickets and receipts never claim display on a phone. |
 | POST | `/api/v1/app/pair` | `{"code", "name", "platform"}`. Returns `{"device_id", "token"}` (shown once). 403 for a wrong, used or expired code; at most 5 failures per 10 minutes |
 | GET / DELETE | `/api/v1/app/me` | This phone (`voice` preferences included); DELETE unpairs it |
 | PUT | `/api/v1/app/me/push-token` | `{"push_token": "ExponentPushToken[...]"}`. Returns whether push is on at the hub |
 | PUT | `/api/v1/app/me/voice` | `{"speak_replies", "language", "voice", "rate", "on_device_recognition_only"}` |
 | GET | `/api/v1/app/sync` | `?after=<seq>&wait=<s ≤ 25>`. Returns `items[]` (`seq`, `kind`: question / alert / incident / chat / coverage / watch / answered / system, `created_ms`, `dedupe_key`, `payload`), `last_seq`, `gap` (reload your lists), `head`. A long poll: waits until something arrives after `after` |
-| GET | `/api/v1/app/home` | `status_text`, `coverage`, `open_incidents[]` and `recent_incidents[]` (each with `assessment`), `questions[]`, `expected_visits[]`, `watches[]`, `outbox_head`, `settings` |
+| GET | `/api/v1/app/home` | `confirmed_at_ms` (hub response time), `status_text`, `coverage`, `open_incidents[]` and `recent_incidents[]` (each with `assessment`), `questions[]`, `expected_visits[]`, `watches[]`, `outbox_head`, `settings`. Cached coverage must be labelled last confirmed, not current while offline or stale. |
 | GET | `/api/v1/app/incidents`, `/api/v1/app/incidents/{id}` | The list (with assessments), and one incident as `brain.recall` (incident, events, assessment, questions, conversation, feedback) |
 | POST | `/api/v1/app/incidents/{id}/actions` | `{"action": "expected\|friends_family\|false_alarm\|not_sure\|not_expected\|investigate\|real_concern", "note"}`. Answers the incident's open question when there is one, otherwise records feedback; `investigate` acknowledges; `real_concern` also protects the recordings. Returns `text`, `incident` and `household_members_changed: false` |
 | GET / POST | `/api/v1/app/questions`, `/api/v1/app/questions/{id}/answer` | As `/api/v1/brain/questions` |

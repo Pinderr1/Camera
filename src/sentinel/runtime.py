@@ -3,6 +3,7 @@ from __future__ import annotations
 import dataclasses
 import json
 import logging
+import os
 import sqlite3
 import threading
 import time
@@ -164,12 +165,19 @@ class SentinelRuntime:
             for key, value in changes.items():
                 if key not in allowed or value not in allowed[key]:
                     raise ValueError(f"invalid setting {key}={value!r}")
-            self.settings |= changes
-            self.engine.arm_mode = self.settings["arm_mode"]
-            self.engine.set_sensitivity(self.settings["sensitivity"])
+            candidate = self.settings | changes
             temporary = self.settings_path.with_suffix(".tmp")
-            temporary.write_text(json.dumps(self.settings, indent=2), encoding="utf-8")
-            temporary.replace(self.settings_path)
+            try:
+                with temporary.open("w", encoding="utf-8") as handle:
+                    handle.write(json.dumps(candidate, indent=2))
+                    handle.flush()
+                    os.fsync(handle.fileno())
+                os.replace(temporary, self.settings_path)
+            finally:
+                temporary.unlink(missing_ok=True)
+            self.settings = candidate
+            self.engine.arm_mode = candidate["arm_mode"]
+            self.engine.set_sensitivity(candidate["sensitivity"])
         self.store.audit(actor, "settings_changed", changes)
         self.bus.publish("settings", dict(self.settings))
         return dict(self.settings)
@@ -512,9 +520,10 @@ class SentinelRuntime:
                     incident.clip_starts[clip] = {"camera_id": camera_id, "started_ms": recorder.clip_started_ms()}
 
     def _notify(self, notification: Notification) -> None:
-        self.bus.publish("notification", notification.as_dict())
+        enabled = self.settings.get("notifications_enabled", True)
+        self.bus.publish("notification", notification.as_dict() | {"delivery_enabled": enabled})
         self.store.audit("system", "notification", notification.as_dict())
-        if self.settings.get("notifications_enabled", True):
+        if enabled:
             self.dispatcher.submit(notification)
 
     def _refresh_person_areas(self) -> None:

@@ -70,7 +70,7 @@ class AppCase(unittest.TestCase):
         self.runtime.update_settings({"arm_mode": "away"}, "test")
         self.runtime.brain.update_preferences({"quiet_hours": None}, "test")  # questions are delivered at once, whatever the hour
         app = FastAPI()
-        add_routes(app, self.service, lambda: "owner", push_send=self.pushed.append)
+        add_routes(app, self.service, lambda: "owner", push_send=self.capture_push)
         self.holder = app.state.interactive
         self.client = TestClient(app)
         self.headers = self.pair()
@@ -80,6 +80,10 @@ class AppCase(unittest.TestCase):
             self.holder.instance.stop()
         self.service.stop()
         self.folder.cleanup()
+
+    def capture_push(self, messages):
+        self.pushed.append(messages)
+        return [{"status": "ok", "id": f"test_ticket_{len(self.pushed)}_{index}"} for index in range(len(messages))]
 
     def pair(self, name="Owner phone"):
         code = self.client.post("/api/v1/app/pairing-codes").json()["code"]

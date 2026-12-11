@@ -2,14 +2,13 @@
 // Activity, Settings) and incident details. The hub stays the source of truth; the app
 // caches what it last saw so it can be read offline.
 
-import * as Notifications from "expo-notifications";
 import { StatusBar } from "expo-status-bar";
 import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { Pressable, SafeAreaView, View } from "react-native";
 
 import { HubClient, Unauthorized, type Credentials } from "./src/api";
 import { notifiable, type FeedItem, type QuickAction } from "./src/logic/feed";
-import { handleResponse, notifyLocally, setupNotifications } from "./src/notifications";
+import { handleResponse, notifyLocally, onNotificationResponse, setupNotifications } from "./src/notifications";
 import { ActivityScreen } from "./src/screens/ActivityScreen";
 import { ChatScreen } from "./src/screens/ChatScreen";
 import { IncidentScreen } from "./src/screens/IncidentScreen";
@@ -34,6 +33,8 @@ export default function App() {
   const [voice, setVoice] = useState<VoicePrefs>(DEFAULT_VOICE);
   const [showCameras, setShowCameras] = useState(false);
   const pushActive = useRef(false);
+  const lastHomeAt = useRef(0);
+  const reloading = useRef(false);
 
   useEffect(() => { loadCredentials().then((stored) => setCreds(stored)); }, []);
   const client = useMemo(() => (creds ? new HubClient(creds) : null), [creds]);
@@ -42,16 +43,21 @@ export default function App() {
     await forgetEverything();
     setCreds(null);
     setHome(null);
+    lastHomeAt.current = 0;
   }, []);
 
   const reload = useCallback(async () => {
-    if (!client) return;
+    if (!client || reloading.current) return;
+    reloading.current = true;
     try {
-      const fresh = await client.home();
+      const fresh = { ...await client.home(), _receivedAtMs: Date.now() };
+      lastHomeAt.current = fresh._receivedAtMs;
       setHome(fresh);
       void cacheSet("home", fresh);
     } catch (error) {
       if (error instanceof Unauthorized) void unpaired();
+    } finally {
+      reloading.current = false;
     }
   }, [client, unpaired]);
 
@@ -63,11 +69,11 @@ export default function App() {
 
   useEffect(() => {
     if (!client) return;
-    void cacheGet("home", null).then((cached) => cached && setHome(cached));
+    void cacheGet("home", null).then((cached) => cached && setHome((current: any) => current ?? cached));
     void reload();
     client.me().then((me) => me.voice && setVoice(me.voice)).catch(() => undefined);
     void setupNotifications(client).then((note) => { setPushNote(note); pushActive.current = !note; });
-    const responses = Notifications.addNotificationResponseReceivedListener((response) => {
+    const responses = onNotificationResponse((response) => {
       void handleResponse(client, response, open).then(reload).catch(() => undefined);
     });
     const loop = new SyncLoop(client, (items: FeedItem[], needsReload: boolean) => {
@@ -76,6 +82,7 @@ export default function App() {
       if (!pushActive.current) items.filter(notifiable).forEach((item) => void notifyLocally(item));
     }, (next) => {
       setStatus(next);
+      if (next === "live" && Date.now() - lastHomeAt.current > 30_000) void reload();
       if (next === "unpaired") void unpaired();
     });
     void loop.start();
@@ -85,7 +92,7 @@ export default function App() {
   if (creds === undefined) return <SafeAreaView style={{ flex: 1, backgroundColor: theme.bg }} />;
   if (!creds || !client) return <PairScreen onPaired={setCreds} />;
 
-  const banner = status === "offline" ? "Can't reach Sentinel. Showing what I last knew; your cameras keep monitoring at home."
+  const banner = status === "offline" ? "Can't reach Sentinel. Showing the last saved information; current monitoring cannot be verified."
     : status === "connecting" ? "Connecting…" : "";
 
   return (
@@ -100,7 +107,7 @@ export default function App() {
           <ChatScreen client={client} refreshKey={chatKey} openQuestions={home?.questions || []} voice={voice} openIncident={setIncidentId}
             openCameras={() => { setShowCameras(true); setTab("activity"); }} onChanged={reload} />
         ) : tab === "activity" ? (
-          <ActivityScreen client={client} home={home} reload={reload} openIncident={setIncidentId} showCameras={showCameras} />
+          <ActivityScreen client={client} home={home} connected={status === "live"} reload={reload} openIncident={setIncidentId} showCameras={showCameras} />
         ) : (
           <SettingsScreen client={client} pushNote={pushNote} onVoice={setVoice} onUnpaired={unpaired} />
         )}

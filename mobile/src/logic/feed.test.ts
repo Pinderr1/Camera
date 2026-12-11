@@ -1,10 +1,30 @@
+/// <reference types="node" />
 // Run: node --test mobile/src/logic/feed.test.ts   (Node 22.6+ strips the types; nothing to install)
 import assert from "node:assert/strict";
 import { test } from "node:test";
 
-import { backoffMs, hubAddressWarning, mergePage, quickAction, type FeedItem } from "./feed.ts";
+import { backoffMs, coverageView, hubAddressWarning, mergePage, notifiable, quickAction, type FeedItem } from "./feed.ts";
 
 const item = (seq: number, kind = "chat", payload: Record<string, any> = {}): FeedItem => ({ seq, kind, created_ms: seq, dedupe_key: "", payload });
+
+test("disconnected, stale and legacy cached coverage never claims current monitoring", () => {
+  const now = 1_800_000_000_000;
+  const home = { _receivedAtMs: now - 1000 };
+  assert.equal(coverageView(home, true, now).current, true);
+  for (const view of [coverageView(home, false, now), coverageView(home, true, now + 60_000),
+                      coverageView({}, true, now), coverageView({ _receivedAtMs: now + 1000 }, true, now)]) {
+    assert.equal(view.current, false);
+    assert.equal(view.title, "Last confirmed status");
+    assert.match(view.note, /Current monitoring cannot be verified/);
+  }
+});
+
+test("muted items stay in the feed without phone-local notifications", () => {
+  for (const kind of ["question", "alert", "watch", "system"]) {
+    assert.equal(notifiable(item(1, kind)), true);
+    assert.equal(notifiable(item(2, kind, { notify: false })), false);
+  }
+});
 
 test("sync pages merge in order without duplicates", () => {
   let state = { lastSeq: 0, items: [] as FeedItem[], needsReload: false };

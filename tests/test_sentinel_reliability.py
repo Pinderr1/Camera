@@ -455,9 +455,10 @@ class RestartAndRecoveryTests(ServiceCase):
         storage.mkdir(parents=True, exist_ok=True)
         (storage / "site.json").write_text('{"site": ', encoding="utf-8")  # would be repaired by an owner
         (storage / "sentinel.db").write_bytes(b"not a database" * 50)
-        child = subprocess.Popen([sys.executable, "-c", "import sys, time; from sentinel import daemon; daemon.acquire_instance(sys.argv[1]); "
-                                  "print('owned', flush=True); time.sleep(60)", str(storage)],
-                                 stdout=subprocess.PIPE, text=True, env={**__import__("os").environ, "PYTHONPATH": "src"})
+        child = subprocess.Popen([sys.executable, "-c", "import sys; from sentinel import daemon; daemon.acquire_instance(sys.argv[1]); "
+                                  "print('owned', flush=True); sys.stdin.readline()", str(storage)],
+                                 stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True,
+                                 env={**__import__("os").environ, "PYTHONPATH": "src"})
         try:
             self.assertEqual(child.stdout.readline().strip(), "owned")
             with self.assertRaises(daemon.InstanceBusy):
@@ -466,9 +467,9 @@ class RestartAndRecoveryTests(ServiceCase):
             self.assertEqual((storage / "sentinel.db").read_bytes(), b"not a database" * 50, "the database is untouched")
             self.assertFalse((storage / "recovery").exists())
         finally:
-            child.kill()
-            child.wait()
-            child.stdout.close()
+            # Let the actual owner exit, not just Windows' venv launcher. The OS
+            # releases its lock without an explicit release_instance call.
+            child.communicate("exit\n", timeout=10)
         second = self.service(config, start_cameras=False)  # the owner is gone (its OS lock went with it)
         self.assertIsNotNone(second.config_recovery)
         self.assertEqual(second.db_recovery["action"], "started_empty")

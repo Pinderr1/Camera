@@ -659,6 +659,24 @@ class EventStore:
             row = self._db.execute("SELECT body FROM brain_records WHERE record_id = ?", (record_id,)).fetchone()
         return json.loads(row["body"]) if row else None
 
+    def update_brain_record(self, record_id: str, kind: str, changes: dict[str, Any], *,
+                            expected: dict[str, Any] | None = None) -> dict[str, Any] | None:
+        """Patch an existing record atomically, including across processes. Never insert:
+        a request holding an old device record must not undo a concurrent revocation.
+        Storage errors propagate to control-plane callers rather than claiming success."""
+        with self._lock, self._db:
+            self._db.execute("BEGIN IMMEDIATE")
+            row = self._db.execute("SELECT body FROM brain_records WHERE record_id = ? AND kind = ?", (record_id, kind)).fetchone()
+            if row is None:
+                return None
+            body = json.loads(row["body"])
+            if any(body.get(key) != value for key, value in (expected or {}).items()):
+                return None
+            body.update(changes)
+            self._db.execute("UPDATE brain_records SET body = ? WHERE record_id = ? AND kind = ?",
+                             (json.dumps(body), record_id, kind))
+        return body
+
     def list_brain_records(self, kind: str, *, ref_id: str | None = None, since_ms: int | None = None,
                            until_ms: int | None = None, limit: int = 200) -> list[dict[str, Any]]:
         """Newest first."""
@@ -701,7 +719,8 @@ class EventStore:
             rows = self._db.execute("SELECT body FROM brain_records WHERE kind = ? AND instr(body, ?) > 0", (kind, contains)).fetchall()
         return [json.loads(row["body"]) for row in rows]
 
-    def delete_brain_records(self, kind: str, *, record_id: str | None = None, before_ms: int | None = None) -> int:
+    def delete_brain_records(self, kind: str, *, record_id: str | None = None, before_ms: int | None = None,
+                             strict: bool = False) -> int:
         clauses, params = ["kind = ?"], [kind]
         if record_id is not None:
             clauses.append("record_id = ?")
@@ -714,6 +733,8 @@ class EventStore:
                 return self._db.execute(f"DELETE FROM brain_records WHERE {' AND '.join(clauses)}", params).rowcount
         except sqlite3.Error as error:
             log.error("brain memory delete failed: %s", error)
+            if strict:
+                raise
             return 0
 
     def _select(self, table: str, order: str, filters: tuple[tuple[str, Any], ...], limit: int) -> list[dict[str, Any]]:

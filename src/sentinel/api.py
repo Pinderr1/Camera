@@ -592,6 +592,8 @@ def create_app(service: SentinelService, *, api_token: str | None) -> FastAPI:
             return runtime.update_settings(changes, actor)
         except ValueError as error:
             raise HTTPException(status_code=422, detail=str(error)) from None
+        except OSError:
+            raise HTTPException(status_code=503, detail="Could not save settings; the previous settings remain active. Check available disk space and file permissions.") from None
 
     @app.get("/api/v1/audit")
     def audit(limit: int = 100, _: str = Depends(require_auth)) -> list[dict[str, Any]]:

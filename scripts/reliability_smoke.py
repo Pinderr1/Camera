@@ -17,6 +17,7 @@ import sys
 import tempfile
 import time
 from collections import namedtuple
+from contextlib import ExitStack
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
@@ -61,12 +62,13 @@ def main() -> int:
     logging.basicConfig(level=logging.ERROR, format="%(levelname)s %(name)s: %(message)s")
     reset_fault_clocks()
     checks: list[tuple[bool, str]] = []
-    with tempfile.TemporaryDirectory() as work:
+    with tempfile.TemporaryDirectory() as work, ExitStack() as cleanup:
         directory = Path(work)
         config = build_config(directory)
         free = {"mb": 50_000}
         disk = lambda path: Usage(100_000 * 2**20, 0, free["mb"] * 2**20)  # noqa: E731
         service = SentinelService(json.loads(json.dumps(config)), disk_usage=disk)
+        cleanup.callback(service.stop)
         notifications = []
         service.runtime.bus.subscribe(lambda topic, payload: notifications.append((time.monotonic(), payload)) if topic == "notification" else None)
         start = time.monotonic()
@@ -123,6 +125,7 @@ def main() -> int:
         for camera in quiet["cameras"]:
             camera["source"].pop("faults")
         restarted = SentinelService(quiet, start_cameras=False)
+        cleanup.callback(restarted.stop)
         restarted.start()
         kinds = [o["kind"] for o in restarted.runtime.store.list_outages(limit=1000) if o["scope"] == "service"]
         checks.append(("service_stopped" in kinds, "graceful restart recorded as a planned stop"))
@@ -134,11 +137,12 @@ def main() -> int:
             Path(str(database) + suffix).unlink(missing_ok=True)
         database.write_bytes(b"damaged" * 1000)
         recovered = SentinelService(quiet, start_cameras=False)
+        cleanup.callback(recovered.stop)
         report = recovered.db_recovery or {}
         checks.append((report.get("action") == "restored_from_backup" and report.get("backup") == backup["name"],
                        f"damaged database restored from {backup['name']}"))
         checks.append((len(recovered.runtime.store.list_outages(limit=1000)) >= len(FAULTS), "outage history survived via the backup"))
-        recovered.runtime.close()
+        recovered.stop()
 
     print()
     for ok, text in checks:

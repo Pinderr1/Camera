@@ -161,6 +161,12 @@ Unexpected visitors and important events keep using the existing questions and a
 
 ## Reliability
 
+- SentinelService owns the app worker. Saved enable/disable and push/AI settings apply without a phone request; shutdown cancels queued work and stops the worker before closing storage. A stopped worker does not resume queued deliveries or make another AI tool round.
+- Device updates patch existing records in a database transaction. An in-flight last-seen, voice or push-token update cannot recreate a revoked phone; a rejected old push token cannot clear a newer one.
+- The global **Push notifications enabled** switch gates Expo and phone-local notifications as well as the original channels. Muted items remain in the authenticated feed with `payload.notify: false`; sync also suppresses local notification of older items while muted. Coverage notifications remain independent of arm mode, and respect this global switch.
+- Push responses are checked per ticket, with at most three attempts for transient transport/rate-limit failures. Invalid tokens are cleared only if still current. `push.sent` / `accepted` count provider-accepted tickets, not receipt or display on a phone. Persisted tickets are checked for receipts after 15 minutes and expire as unconfirmed at 24 hours. `provider_received` means handoff to Apple/Google; phone display remains unconfirmed. See [Expo's ticket and receipt contract](https://docs.expo.dev/push-notifications/sending-notifications/).
+- Processing, overflow and push problems appear in the `interactive` health component. Provider error text and push tokens never enter its logs or public status.
+- The phone timestamps a successful home response. Offline, reconnecting or stale coverage is labelled **Last confirmed status**, with update time/age; it never claims the hub kept monitoring while unreachable.
 - Bus callbacks only enqueue (bounded queue, overflow counted). One worker writes the outbox and sends pushes, and any failure there is contained.
 - Phones catch up after being offline or reconnecting by asking from their last sequence number. A phone further behind than the kept page (or one ahead after a restore) gets `gap: true` and reloads its lists.
 - Questions created in quiet hours are delivered when quiet hours end. A camera clock up to a minute ahead of the hub's does not delay a question, and windows ending "now" reach 5 minutes ahead for the same reason.

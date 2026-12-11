@@ -5,6 +5,7 @@
 // cannot recognize on-device, voice input stays off and the keyboard's own dictation
 // or typing is the fallback. Voice never changes what the Guardian may do.
 
+import { isRunningInExpoGo, requireOptionalNativeModule } from "expo";
 import * as Speech from "expo-speech";
 
 export type VoicePrefs = { speak_replies: boolean; language: string; voice: string; rate: number; on_device_recognition_only: boolean };
@@ -29,6 +30,14 @@ type Recognizer = { start: (onText: (text: string, final: boolean) => void, onEn
 
 /** A speech recognizer, or null with the reason it is unavailable. */
 export function recognizer(prefs: VoicePrefs): { recognizer: Recognizer | null; reason: string } {
+  // Check for the native module before loading the package: its import calls requireNativeModule,
+  // and when that fails during a render Metro reports the error as a crash instead of letting the
+  // catch below see it. Expo Go has no ExpoSpeechRecognition; development builds do.
+  if (!requireOptionalNativeModule("ExpoSpeechRecognition")) {
+    return { recognizer: null, reason: isRunningInExpoGo()
+      ? "Voice input isn't available in Expo Go. Type, or use the microphone on your phone's keyboard."
+      : "Voice input isn't available in this build; type, or use the microphone on your phone's keyboard." };
+  }
   let module: any;
   try {
     // eslint-disable-next-line @typescript-eslint/no-var-requires

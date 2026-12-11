@@ -163,6 +163,11 @@ class SentinelService:
         self._stop = threading.Event()
         self._released = False
         self._threads: list[threading.Thread] = []
+        self._shutdown_lock = threading.Lock()
+        from .interactive.service import InteractiveController
+
+        self.interactive = InteractiveController(self.runtime)
+        self.interactive.configure()
 
     @property
     def drone(self):
@@ -194,7 +199,13 @@ class SentinelService:
     def stop(self) -> None:
         """Graceful: stop cameras (clips are finalised), close open outages,
         flush the database, and mark the run as cleanly stopped."""
+        with self._shutdown_lock:
+            if not self._released:
+                self._shutdown()
+
+    def _shutdown(self) -> None:
         self._stop.set()
+        self.interactive.stop()  # unsubscribe and cancel phone work before closing its store/brain
         self.flame.stop()
         self.lab.stop()
         self.supervisor.stop()
@@ -232,8 +243,11 @@ class SentinelService:
         config = resolve_env(raw)
         with self._config_lock:
             previous = {camera["id"]: pipeline_key(self.config, camera) for camera in cameras(self.config)}
+            if any(self.config.get(key) != config.get(key) for key in ("interactive", "brain")):
+                self.interactive.suspend()
             self.config = config
             self.runtime.reconfigure(config)
+            self.interactive.configure()
             self.supervisor.settings = SupervisorSettings.from_dict(config.get("health", {}).get("supervisor"))
             self.storage_guard.settings = StorageSettings.from_dict(config.get("storage"))
             self._build_drones(config)
@@ -741,6 +755,7 @@ class SentinelService:
             for name, task, every_s, first_after_s in (
                 ("supervise", self._supervise, 1.0, 0.0),
                 ("runtime", self.runtime.housekeeping, 1.0, 0.0),
+                ("interactive", self._check_interactive_health, 1.0, 0.0),
                 ("runstate", self.runstate.beat, 10.0, 0.0),
                 ("storage", self._check_storage, storage_settings().check_interval_s, 0.0),
                 ("resources", self.resources.sample, 15.0, 0.0),
@@ -756,6 +771,11 @@ class SentinelService:
     def _supervise(self) -> None:
         with self._config_lock:
             self.supervisor.check()
+
+    def _check_interactive_health(self) -> None:
+        instance = self.interactive.instance
+        state, detail = instance.health_report() if instance else ("ok", "")
+        self.runtime.health.set_component("interactive", state, detail, int(time.time() * 1000), notify=False)
 
     def _check_storage(self) -> None:
         status = self.storage_guard.check()

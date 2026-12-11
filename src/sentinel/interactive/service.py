@@ -48,10 +48,14 @@ class InteractiveService:
     def __init__(self, runtime: Any, settings: InteractiveSettings, *, push_send=None, ai_provider=None) -> None:
         self.runtime = runtime
         self.settings = settings
+        self._stopping = threading.Event()
+        self._intake_lock = threading.Lock()
         store = runtime.store
         self.devices = AppDevices(store, code_minutes=settings.pairing_code_minutes, max_devices=settings.max_devices)
         self.outbox = AppOutbox(store, keep_days=settings.outbox_days)
-        self.push = PushSender(settings.push, send=push_send)
+        self.push = PushSender(settings.push, send=push_send, store=store, clear_token=self.devices.clear_push_token,
+                               allowed=lambda: not self._stopping.is_set() and runtime.settings.get("notifications_enabled", True),
+                               stopping=self._stopping)
         self.chat = GuardianChat(self)
         self.ai = None
         if settings.ai.get("provider", "none") != "none":
@@ -70,31 +74,54 @@ class InteractiveService:
         self._watch_hits: set[tuple[str, str]] = set()
         self.dropped = self.errors = 0
         self.last_error = ""
+        self._last_problem_ms = 0
 
     # ---- lifecycle --------------------------------------------------------------------
 
     def start(self) -> None:
+        if self._stopping.is_set() or self.alive:
+            return
         self._unsubscribe = self.runtime.bus.subscribe(self._on_bus)
         self._thread = threading.Thread(target=self._run, name="sentinel-interactive", daemon=True)
         self._thread.start()
 
-    def stop(self) -> None:
-        if self._unsubscribe:
-            self._unsubscribe()
-            self._unsubscribe = None
-        try:
-            self._queue.put_nowait(None)
-        except queue.Full:
-            pass
-        if self._thread is not None:
-            self._thread.join(5)
+    @property
+    def alive(self) -> bool:
+        return self._thread is not None and self._thread.is_alive()
+
+    def stop(self, wait: bool = True) -> None:
+        with self._intake_lock:
+            if not self._stopping.is_set():
+                self._stopping.set()
+                if self._unsubscribe:
+                    self._unsubscribe()
+                    self._unsubscribe = None
+                self._drain()
+                try:
+                    self._queue.put_nowait(None)
+                except queue.Full:
+                    pass
+        if wait and self._thread is not None:
+            self._thread.join(12)  # the fixed push transport has a 10-second timeout
+
+    def _drain(self) -> None:
+        while True:
+            try:
+                self._queue.get_nowait()
+            except queue.Empty:
+                return
+            self._queue.task_done()
 
     def _on_bus(self, topic: str, payload: dict[str, Any]) -> None:
-        if topic in ("brain.question", "notification", "brain.incident", "health", "event", "brain.owner_response"):
-            try:
-                self._queue.put_nowait((topic, payload))
-            except queue.Full:
-                self.dropped += 1
+        with self._intake_lock:
+            if self._stopping.is_set():
+                return
+            if topic in ("brain.question", "notification", "brain.incident", "health", "event", "brain.owner_response"):
+                try:
+                    self._queue.put_nowait((topic, payload))
+                except queue.Full:
+                    self.dropped += 1
+                    self._last_problem_ms = _now()
 
     def flush(self, timeout: float = 5.0) -> bool:
         deadline = time.monotonic() + timeout
@@ -107,20 +134,22 @@ class InteractiveService:
         return True
 
     def _run(self) -> None:
-        while True:
+        while not self._stopping.is_set():
             try:
-                item = self._queue.get(timeout=30)
+                item = self._queue.get(timeout=0.25)
             except queue.Empty:
-                self._contained("tick", self._tick)
+                if not self._stopping.is_set() and _now() - self._last_tick_ms >= 30_000:
+                    self._contained("tick", self._tick)
                 continue
             try:
-                if item is None:
-                    return
+                if item is None or self._stopping.is_set():
+                    continue
                 self._contained(item[0], lambda: self._handle(*item))
                 if _now() - self._last_tick_ms >= 30_000:
                     self._contained("tick", self._tick)
             finally:
                 self._queue.task_done()
+        self._drain()
 
     def _contained(self, what: str, work) -> None:
         try:
@@ -128,6 +157,7 @@ class InteractiveService:
         except Exception as error:  # the app never affects monitoring
             self.errors += 1
             self.last_error = str(error)[:200]
+            self._last_problem_ms = _now()
             log.exception("interactive guardian failed on %s", what)
 
     # ---- what phones are told ---------------------------------------------------------------
@@ -136,13 +166,18 @@ class InteractiveService:
         brain = self.runtime.brain
         return brain.preferences.as_dict() if brain is not None else {}
 
-    def _deliver(self, kind: str, payload: dict[str, Any], dedupe_key: str, push_kind: str | None = None) -> dict[str, Any]:
-        item, created = self.outbox.append(kind, payload, dedupe_key)
+    def _deliver(self, kind: str, payload: dict[str, Any], dedupe_key: str, push_kind: str | None = None) -> dict[str, Any] | None:
+        if self._stopping.is_set():
+            return None
+        notify = bool(push_kind and self.runtime.settings.get("notifications_enabled", True))
+        item, created = self.outbox.append(kind, payload | {"notify": notify}, dedupe_key)
         if created and push_kind:
             self.push.push(self.devices.push_targets(), push_kind, item)
         return item
 
     def _handle(self, topic: str, payload: dict[str, Any]) -> None:
+        if self._stopping.is_set():
+            return
         if topic == "brain.question":
             # Quiet hours: delivered when they end. Camera clocks may run a few seconds ahead of the hub's,
             # so only a real delay (more than a minute) holds a question back.
@@ -155,12 +190,15 @@ class InteractiveService:
                 body = {"incident_id": payload["incident_id"], "severity": payload["severity"], "title": payload["title"],
                         "text": payload["message"], "kind": payload["kind"], "ms": payload["timestamp_ms"],
                         "actions": ["expected", "false_alarm", "not_sure", "investigate", "show_cameras"]}
-                self._deliver("alert", body, f"alert:{payload['incident_id']}:{payload['severity']}:{payload['kind']}", "alert")
+                self._deliver("alert", body, f"alert:{payload['incident_id']}:{payload['severity']}:{payload['kind']}",
+                              "alert" if payload.get("delivery_enabled", True) else None)
             elif payload.get("kind") == "system":  # coverage lost / restored: people must know (boundary 10)
                 item = self._deliver("system", {"title": payload["title"], "text": payload["message"], "severity": payload["severity"],
-                                                "ms": payload["timestamp_ms"]}, f"system:{payload['timestamp_ms']}:{payload['title']}", "alert")
+                                                "ms": payload["timestamp_ms"]}, f"system:{payload['timestamp_ms']}:{payload['title']}",
+                                     "alert" if payload.get("delivery_enabled", True) else None)
                 # Also said in the conversation (every personality), so "why?" and "what did I miss?" have something to follow.
-                self._say(f"{payload['title']}. {payload['message']}".strip(), "coverage", f"system:{item['seq']}")
+                if item is not None:
+                    self._say(f"{payload['title']}. {payload['message']}".strip(), "coverage", f"system:{item['seq']}")
         elif topic == "brain.incident":
             previous = self._classification.get(payload["incident_id"])
             if previous != payload["classification"] or payload.get("incident_status") == "closed":
@@ -186,7 +224,7 @@ class InteractiveService:
 
     def _say(self, text: str, topic: str, dedupe_key: str) -> dict[str, Any] | None:
         brain = self.runtime.brain
-        if brain is None or not text:
+        if brain is None or not text or self._stopping.is_set():
             return None
         now = _now()
         message = brain.memory.add_message({"message_id": f"m_{now}_p_{secrets.token_hex(3)}", "incident_id": "", "created_ms": now,
@@ -220,6 +258,8 @@ class InteractiveService:
                                    "expires_ms": question["expires_ms"]}, f"question:{question['question_id']}", "question")
 
     def _tick(self) -> None:
+        if self._stopping.is_set():
+            return
         now = _now()
         self._last_tick_ms = now
         for question_id, question in list(self._deferred.items()):
@@ -227,6 +267,9 @@ class InteractiveService:
                 self._deferred.pop(question_id)
                 self._question(question)
         self._materialize_standing(now)
+        if self._stopping.is_set():
+            return
+        self.push.poll_receipts(now)
         if now - self._last_purge_ms >= 3_600_000:
             self._last_purge_ms = now
             self.outbox.purge(now)
@@ -301,10 +344,12 @@ class InteractiveService:
         """Each matching day, a saved weekly preference becomes that day's temporary expected
         visit in the brain (the same advisory context as a declared visit)."""
         brain = self.runtime.brain
-        if brain is None:
+        if brain is None or self._stopping.is_set():
             return
         today = datetime.fromtimestamp(now_ms / 1000)
         for standing in self.runtime.store.list_brain_records("app_standing", limit=100):
+            if self._stopping.is_set():
+                return
             day = today.strftime("%Y-%m-%d")
             if today.weekday() not in standing["weekdays"] or standing.get("last_day") == day:
                 continue
@@ -321,7 +366,8 @@ class InteractiveService:
                 log.warning("weekly visit preference not applied today: %s", error)
                 continue
             standing["last_day"] = day
-            self.runtime.store.put_brain_record(standing["standing_id"], "app_standing", "", standing["created_ms"], standing)
+            if not self._stopping.is_set():
+                self.runtime.store.put_brain_record(standing["standing_id"], "app_standing", "", standing["created_ms"], standing)
 
     # ---- owner-confirmed notes (conversation context only) -------------------------------------------------
 
@@ -374,5 +420,62 @@ class InteractiveService:
 
     def status(self) -> dict[str, Any]:
         return {"enabled": True, "devices": len(self.devices.list()), "outbox_head": self.outbox.seq, "push": {"provider": self.push.provider,
-                "content": self.push.content, "sent": self.push.sent, "failed": self.push.failed}, "dropped": self.dropped, "errors": self.errors,
+                "content": self.push.content, "sent": self.push.sent, "accepted": self.push.sent, "submitted": self.push.submitted,
+                "provider_received": self.push.provider_received, "pending_receipts": len(self.push._pending),
+                "delivery": "unconfirmed", "failed": self.push.failed, "last_error": self.push.last_error}, "dropped": self.dropped, "errors": self.errors,
                 "brain": self.runtime.brain is not None, "ai": self.ai.status() if self.ai else {"configured_provider": "none", "mode": "local"}}
+
+    def health_report(self) -> tuple[str, str]:
+        if not self.alive and not self._stopping.is_set():
+            return "degraded", "the phone feed worker stopped; camera monitoring is unaffected"
+        if self.push.last_error and _now() - self.push.last_problem_ms < 600_000:
+            return "degraded", self.push.last_error
+        if self._last_problem_ms and _now() - self._last_problem_ms < 600_000:
+            return "degraded", "phone feed processing failed or overflowed; camera monitoring is unaffected"
+        return "ok", ""
+
+
+class InteractiveController:
+    """One process-owned phone service. Routes read this holder; configuration
+    changes and shutdown own its lifecycle even when no phone is making requests."""
+
+    def __init__(self, runtime: Any) -> None:
+        self.runtime = runtime
+        self.instance: InteractiveService | None = None
+        self.settings: InteractiveSettings | None = None
+        self._lock = threading.RLock()
+        self._closed = False
+        self._push_send = self._ai_provider = None
+
+    def get(self) -> InteractiveService | None:
+        with self._lock:
+            return self.instance
+
+    def suspend(self) -> None:
+        with self._lock:
+            if self.instance is not None:
+                self.instance.stop()
+                self.instance = None
+
+    def configure(self, *, push_send=None, ai_provider=None) -> None:
+        with self._lock:
+            if self._closed:
+                return
+            changed = False
+            for name, value in (("_push_send", push_send), ("_ai_provider", ai_provider)):
+                if value is not None and value is not getattr(self, name):
+                    setattr(self, name, value)
+                    changed = True
+            settings = InteractiveSettings.from_dict(self.runtime.config.get("interactive"))
+            wanted = settings.enabled and self.runtime.brain is not None
+            if self.instance is not None and (changed or not wanted or self.settings != settings):
+                self.suspend()
+            self.settings = settings
+            if wanted and self.instance is None:
+                self.instance = InteractiveService(self.runtime, settings, push_send=self._push_send, ai_provider=self._ai_provider)
+                self.instance.start()
+
+    def stop(self) -> None:
+        with self._lock:
+            self._closed = True
+            self.suspend()

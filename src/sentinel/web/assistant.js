@@ -6,7 +6,7 @@
 // Passwords never go to the assistant endpoints: the sign-in card posts them
 // straight to the existing channel search, which keeps them server-side.
 
-const guide = { status: null, conversationId: null, conversations: [], sending: false, navigated: false };
+const guide = { status: null, conversationId: null, conversations: [], sending: false, navigated: false, settingsDirty: false, loadPromise: null };
 const GUIDE_KEY = "sentinel.guide.conversation";
 
 document.querySelectorAll(".tabs button").forEach((button) => button.addEventListener("click", () => { guide.navigated = true; }));
@@ -32,7 +32,21 @@ function guideText(text) {
 
 // ---- loading ------------------------------------------------------------------------------
 
-async function loadGuide() {
+function loadGuide() {
+  if (guide.loadPromise) return guide.loadPromise;
+  $("#guide-messages").setAttribute("aria-busy", "true");
+  $("#guide-input").disabled = true;
+  $("#guide-send").disabled = true;
+  guide.loadPromise = loadGuideData().finally(() => {
+    guide.loadPromise = null;
+    $("#guide-messages").setAttribute("aria-busy", "false");
+    $("#guide-input").disabled = false;
+    $("#guide-send").disabled = guide.sending;
+  });
+  return guide.loadPromise;
+}
+
+async function loadGuideData() {
   try {
     guide.status = await api("/assistant");
     guide.conversations = await api("/assistant/conversations");
@@ -57,6 +71,10 @@ function renderGuideStatus() {
     <details><summary class="small">What is shared</summary><ul class="small">${s.privacy.map((p) => `<li>${esc(p)}</li>`).join("")}</ul>
     ${s.reason ? `<p class="small muted">${esc(s.reason)}</p>` : ""}</details>`;
   const form = $("#guide-settings");
+  form.provider.disabled = false;
+  form.share_network_details.disabled = false;
+  form.querySelector("button[type=submit]").disabled = false;
+  if (guide.settingsDirty) return; // a background refresh must not overwrite an unsaved choice/key
   form.provider.value = s.configured_provider || "none";
   form.share_network_details.checked = !!s.share_network_details;
   fillModels(form, s.configured_model || s.model);
@@ -72,6 +90,8 @@ function fillModels(form, selected) {
   $("#guide-key-label").textContent = form.provider.value === "none" ? "API key" : `${form.provider.value === "deepseek" ? "DeepSeek" : "Anthropic"} API key`;
 }
 $("#guide-settings").provider.addEventListener("change", (event) => fillModels(event.target.form, null));
+$("#guide-settings").addEventListener("input", () => { guide.settingsDirty = true; });
+$("#guide-settings").addEventListener("change", () => { guide.settingsDirty = true; });
 
 function renderConversationList() {
   $("#guide-conversations").innerHTML = guide.conversations.map((c) => `<li class="${c.id === guide.conversationId ? "selected" : ""}">
@@ -178,6 +198,7 @@ async function ensureConversation() {
 }
 
 async function sendGuide(text) {
+  if (guide.loadPromise) await guide.loadPromise;
   text = String(text || "").trim();
   if (!text || guide.sending) return;
   guide.sending = true;
@@ -341,6 +362,7 @@ $("#guide-settings").addEventListener("submit", async (event) => {
   try {
     guide.status = await api("/assistant/settings", { method: "PUT", body: JSON.stringify(body) });
     form.api_key.value = "";
+    guide.settingsDirty = false;
     renderGuideStatus();
     toast("Assistant settings saved", guide.status.mode === "ai" ? "AI answers are on." : guide.status.reason, "info");
   } catch (error) {

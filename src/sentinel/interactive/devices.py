@@ -97,8 +97,8 @@ class AppDevices:
             return None
         now_ms = now_ms or _now()
         if now_ms - device.get("last_seen_ms", 0) >= TOUCH_INTERVAL_MS:
-            device["last_seen_ms"] = now_ms
-            self.store.put_brain_record(device_id, "app_device", "", device["paired_ms"], device)
+            device = self.store.update_brain_record(device_id, "app_device", {"last_seen_ms": now_ms},
+                                                    expected={"token_hash": device["token_hash"]})
         return device
 
     def list(self) -> list[dict[str, Any]]:
@@ -113,17 +113,26 @@ class AppDevices:
         device = self.store.get_brain_record(device_id)
         if device is None or not device_id.startswith("app_"):
             raise KeyError(device_id)
-        self.store.delete_brain_records("app_device", record_id=device_id)
+        self.store.delete_brain_records("app_device", record_id=device_id, strict=True)
         self.store.audit(actor, "app_device_revoked", {"device_id": device_id, "name": device.get("name", "")})
         return self.public(device)
 
     def set_push_token(self, device: dict[str, Any], push_token: str) -> None:
-        device["push_token"] = str(push_token or "")[:200]
-        self.store.put_brain_record(device["device_id"], "app_device", "", device["paired_ms"], device)
+        self._update(device, {"push_token": str(push_token or "")[:200]})
 
     def set_voice(self, device: dict[str, Any], voice: dict[str, Any]) -> None:
-        device["voice"] = voice
-        self.store.put_brain_record(device["device_id"], "app_device", "", device["paired_ms"], device)
+        self._update(device, {"voice": voice})
+
+    def _update(self, device: dict[str, Any], changes: dict[str, Any]) -> None:
+        updated = self.store.update_brain_record(device["device_id"], "app_device", changes,
+                                                expected={"token_hash": device.get("token_hash")})
+        if updated is None:
+            raise PairingError("this phone is no longer paired")
+        device.update(updated)
+
+    def clear_push_token(self, device_id: str, token: str) -> None:
+        # A delayed rejection must not clear a newer token, or recreate a revoked phone.
+        self.store.update_brain_record(device_id, "app_device", {"push_token": ""}, expected={"push_token": token})
 
     def push_targets(self) -> list[dict[str, Any]]:
         return [device for device in self.store.list_brain_records("app_device", limit=200) if device.get("push_token")]

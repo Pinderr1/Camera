@@ -1,0 +1,91 @@
+# Sentinel's TestPilot manifest. TestPilot (C:\Users\pinde\Testpilot) discovers and runs these suites centrally.
+# Everything here is simulation or recorded data: no camera, aircraft or vehicle is commanded. Physical hardware tests
+# are supervised only (an operator at the keyboard confirms each run; an agent can never start one).
+
+[project]
+display = "Sentinel"
+
+[suites.sentinel]
+command = '.venv\Scripts\python -m unittest discover -s tests -p "test_sentinel_*.py"'
+env = { PYTHONPATH = "src;tests" }
+environment = "this PC (unit, API and simulated-fault tests)"
+timeout_s = 3600
+
+[suites.engine]
+command = '.venv\Scripts\python -m unittest tests.test_sentinel_engine tests.test_sentinel_incidents tests.test_sentinel_correlation tests.test_sentinel_tracker tests.test_sentinel_scenarios tests.test_sentinel_brain'
+env = { PYTHONPATH = "src;tests" }
+environment = "this PC (events, incidents, tracking, scenarios)"
+timeout_s = 1200
+
+[suites.detectors]
+command = '.venv\Scripts\python -m unittest tests.test_sentinel_detectors tests.test_sentinel_animal_detector tests.test_sentinel_environment'
+env = { PYTHONPATH = "src;tests" }
+environment = "this PC"
+timeout_s = 1200
+
+[suites.drone]
+# SITL tests skip themselves unless SENTINEL_SITL=1 (see suite drone-sitl).
+command = '.venv\Scripts\python -m unittest discover -s tests -p "test_sentinel_drone*.py"'
+env = { PYTHONPATH = "src;tests" }
+environment = "this PC (simulated drone adapter, safety monitor, approvals)"
+timeout_s = 1800
+
+[suites.drone-sitl]
+command = '.venv\Scripts\python -m unittest tests.test_sentinel_drone_sitl'
+env = { PYTHONPATH = "src;tests", SENTINEL_SITL = "1" }
+environment = "ArduPilot SITL (simulation, ~5 min)"
+timeout_s = 1200
+
+[suites.reliability-smoke]
+command = '.venv\Scripts\python scripts\reliability_smoke.py'
+result_format = "checks"  # named fault assertions plus a matching n/m completion summary
+env = { PYTHONPATH = "src;tests" }
+environment = "this PC (simulated camera faults, ~1 min)"
+timeout_s = 600
+
+[suites.replay-prowler]
+command = '.venv\Scripts\python -m sentinel replay --scenario config/scenarios/prowler.json --at 2026-10-12T02:00:00'
+env = { PYTHONPATH = "src;tests" }
+environment = "this PC (scenario replay)"
+timeout_s = 600
+
+[suites.netdiag]
+command = '.venv\Scripts\python -m unittest tests.test_sentinel_netdiag'
+env = { PYTHONPATH = "src;tests" }
+environment = "this PC (simulated networks)"
+timeout_s = 600
+
+[impact]
+test_files = ["tests/**"]
+ignore = ["**/*.md", "docs/**", "bench_runs/**", "detector_runs/**", "data/**", "models/**"]
+
+[impact.map]
+"src/sentinel/drone/**" = ["suite:drone"]
+"src/sentinel/companion/**" = ["suite:drone"]
+"src/sentinel/flame/**" = ["suite:drone"]
+"src/sentinel/netdiag/**" = ["suite:netdiag"]
+"src/sentinel/detectors*.py" = ["suite:detectors"]
+"src/sentinel/vision.py" = ["suite:detectors"]
+"src/sentinel/environment.py" = ["suite:detectors"]
+"src/sentinel/engine.py" = ["suite:engine", "suite:replay-prowler"]
+"src/sentinel/incidents.py" = ["suite:engine", "suite:replay-prowler"]
+"src/sentinel/correlation.py" = ["suite:engine"]
+"src/sentinel/tracker.py" = ["suite:engine"]
+"src/sentinel/rules.py" = ["suite:engine", "suite:replay-prowler"]
+"src/sentinel/brain/**" = ["suite:engine"]
+"src/sentinel/replay.py" = ["suite:replay-prowler"]
+"src/sentinel/health.py" = ["suite:reliability-smoke"]
+"src/sentinel/supervisor.py" = ["suite:reliability-smoke"]
+"src/sentinel/streams.py" = ["suite:reliability-smoke"]
+"src/sentinel/**" = ["suite:sentinel"]
+"config/scenarios/**" = ["suite:engine", "suite:replay-prowler"]
+"tests/test_sentinel_drone*.py" = ["suite:drone"]
+"tests/**" = ["suite:sentinel"]
+
+[readiness]
+required = ["suite:sentinel", "suite:reliability-smoke", "suite:drone-sitl"]
+manual = ["Physical camera / DVR on the install network", "Multi-day run on real cameras",
+          "Push notification delivered to a real phone", "Drone: telemetry-only check on the real aircraft (supervised)"]
+
+[provenance]
+runtime_include = ["src/**", "config/**", "webapp/**", "pyproject.toml", "requirements*.txt", "setup.py", "setup.cfg"]

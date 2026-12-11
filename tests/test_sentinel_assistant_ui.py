@@ -89,6 +89,8 @@ class AssistantUiTests(unittest.TestCase):
         self.assertEqual(self.errors, [], "JavaScript errors in the page")
 
     def say(self, text):
+        self.page.click('nav.tabs [data-tab="guide"]')
+        expect(self.page.locator("#guide-messages")).to_have_attribute("aria-busy", "false")
         before = self.page.locator(".guide-msg.assistant").count()
         self.page.fill("#guide-input", text)
         self.page.keyboard.press("Enter")
@@ -163,6 +165,8 @@ class AssistantUiTests(unittest.TestCase):
         from unittest import mock
 
         page = self.page
+        page.click('nav.tabs [data-tab="guide"]')
+        expect(page.locator("#guide-messages")).to_have_attribute("aria-busy", "false")
         page.locator(".guide-settings-box summary").click()
         page.select_option("#guide-settings [name=provider]", "deepseek")
         expect(page.locator("#guide-settings [name=model] option")).to_have_count(2)
@@ -186,6 +190,34 @@ class AssistantUiTests(unittest.TestCase):
             expect(self.say("Is my house actually protected?")).to_contain_text("can't promise protection")
         page.request.put(f"http://127.0.0.1:{self.port}/api/v1/assistant/settings", data=json.dumps({"provider": "none"}),
                          headers={"Content-Type": "application/json"})
+
+    def test_settings_wait_for_initial_status_and_preserve_unsaved_choices(self):
+        page = self.page
+        page.add_init_script("""(() => {
+          const original = window.fetch.bind(window);
+          const pending = [];
+          window.releaseGuideStatus = () => pending.splice(0).forEach(run => run());
+          window.fetch = (input, options) => String(input).endsWith('/api/v1/assistant')
+            ? new Promise(resolve => pending.push(() => resolve(original(input, options))))
+            : original(input, options);
+        })();""")
+        page.reload()
+        page.click('nav.tabs [data-tab="guide"]')
+        page.locator(".guide-settings-box summary").click()
+        provider = page.locator("#guide-settings [name=provider]")
+        expect(provider).to_be_disabled()
+        expect(page.locator("#guide-input")).to_be_disabled()
+        page.evaluate("window.releaseGuideStatus()")
+        expect(provider).to_be_enabled()
+        expect(page.locator("#guide-input")).to_be_enabled()
+        page.select_option("#guide-settings [name=provider]", "deepseek")
+        page.select_option("#guide-settings [name=model]", "deepseek-v4-pro")
+        # A second status refresh is held too; it must not reset a choice that has not been saved.
+        page.evaluate("window.guideRefresh = loadGuide(); void 0")
+        page.evaluate("window.releaseGuideStatus()")
+        page.evaluate("window.guideRefresh")
+        expect(provider).to_have_value("deepseek")
+        expect(page.locator("#guide-settings [name=model]")).to_have_value("deepseek-v4-pro")
 
     def test_phone_layout(self):
         self.page.set_viewport_size({"width": 390, "height": 844})

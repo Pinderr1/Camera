@@ -6,11 +6,10 @@ The backend is documented in [docs/interactive.md](../docs/interactive.md), and 
 
 ## Status
 
-The app has **not been built or run on a phone yet**. Its dependencies were not installed in this repository, so what has been verified is only this:
+The app targets **Expo SDK 57** (React Native 0.86, React 19.2), the SDK the App Store version of Expo Go opens (October 2026; SDK 58 is not in Expo Go on iOS yet). It has **not yet run on a phone**. What has been verified:
+- `npm run typecheck` passes, and `npx expo export` bundles it for iOS and Android;
 - the pure logic (`src/logic/feed.ts`) passes `npm test`, which runs `node --test` with nothing to install;
 - every hub route the app uses is covered by `tests/test_sentinel_interactive.py`.
-
-Expect small fixes when you first install it: package versions, and types under `npm run typecheck`.
 
 ## Run it
 
@@ -39,7 +38,7 @@ Expect small fixes when you first install it: package versions, and types under 
    npx expo start           # scan the QR code with Expo Go, or press a / i for an emulator
    ```
 
-   Expo Go is enough for the conversation, activity, settings and spoken replies. **Voice input and remote push need a development build**: run `npx expo run:android` or `npx expo run:ios`, or use an EAS build.
+   Expo Go is enough for the conversation, activity, settings and spoken replies. Where Expo Go lacks some of `expo-notifications`' native modules (Android Expo Go has no `ExpoTopicSubscriptionModule`), the app checks first and runs without notifications instead of crashing; Settings says so. **Voice input and remote push need a development build**: run `npx expo run:android` or `npx expo run:ios`, or use an EAS build.
 
 4. Pair: create a code on the hub (`python -m sentinel.interactive pair --config <your config>`, or `POST /api/v1/app/pairing-codes` with the hub token), then type the hub address and the code into the app. A code works once, for 10 minutes.
 

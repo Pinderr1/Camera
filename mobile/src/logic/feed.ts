@@ -32,7 +32,21 @@ export function backoffMs(attempt: number, random: () => number = Math.random): 
 
 /** Items worth a notification on the phone while the app is open (push covers the rest). */
 export function notifiable(item: FeedItem): boolean {
-  return item.kind === "question" || item.kind === "alert" || item.kind === "watch" || item.kind === "system";
+  return item.payload.notify !== false && (item.kind === "question" || item.kind === "alert" || item.kind === "watch" || item.kind === "system");
+}
+
+/** Cached coverage describes the last successful home response, never current
+ *  monitoring while disconnected or after that response has gone stale. */
+export function coverageView(home: any, connected: boolean, nowMs = Date.now()) {
+  const confirmedAt = Number(home?._receivedAtMs || 0);
+  const ageMs = nowMs - confirmedAt;
+  const current = connected && confirmedAt > 0 && ageMs >= 0 && ageMs <= 45_000;
+  const when = confirmedAt > 0 ? new Date(confirmedAt).toLocaleString() : "time unavailable";
+  return {
+    current,
+    title: current ? "Now" : "Last confirmed status",
+    note: current ? "" : `Last update: ${when}${confirmedAt > 0 ? ` · ${Math.max(0, Math.floor(ageMs / 60_000))} min ago` : ""}. Current monitoring cannot be verified.`,
+  };
 }
 
 export type QuickAction =

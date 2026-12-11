@@ -18,7 +18,7 @@ const ACTIONS: [string, string][] = [
 function Clip({ client, path }: { client: HubClient; path: string }) {
   const theme = useTheme();
   const player = useVideoPlayer(client.imageSource(`/api/v1/app/media/${path}`));
-  return <VideoView player={player} nativeControls allowsFullscreen
+  return <VideoView player={player} nativeControls fullscreenOptions={{ enable: true }}
     style={{ width: "100%", aspectRatio: 16 / 9, borderRadius: 8, backgroundColor: theme.border, marginTop: 6 }} />;
 }
 

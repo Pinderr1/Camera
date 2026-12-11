@@ -27,7 +27,6 @@ from pydantic import BaseModel, ConfigDict, Field
 
 from ..assistant.privacy import scrub_secrets
 from .devices import PairingError
-from .settings import InteractiveSettings
 
 MAX_WAIT_S = 25.0
 INCIDENT_ACTIONS = ("expected", "friends_family", "false_alarm", "not_sure", "not_expected", "investigate", "real_concern")
@@ -99,33 +98,15 @@ class AISettingsBody(Strict):
     confirm_external: bool = False  # required to turn DeepSeek on: the owner's messages and activity summaries leave the hub
 
 
-class _Holder:
-    def __init__(self) -> None:
-        self.instance = None
-        self.settings: InteractiveSettings | None = None
-
-
 def add_routes(app: FastAPI, service: Any, require_auth: Any, *, push_send=None, ai_provider=None) -> None:
     runtime = service.runtime
-    holder = _Holder()
+    holder = service.interactive
+    holder.configure(push_send=push_send, ai_provider=ai_provider)
     app.state.interactive = holder
 
     def current():
-        """The running service, started or restarted to match the config (and stopped when off)."""
-        settings = InteractiveSettings.from_dict(runtime.config.get("interactive"))
-        wanted = settings.enabled and runtime.brain is not None
-        if holder.instance is not None and (not wanted or holder.settings != settings):
-            holder.instance.stop()
-            holder.instance = None
-        if wanted and holder.instance is None:
-            from .service import InteractiveService
-
-            holder.instance = InteractiveService(runtime, settings, push_send=push_send, ai_provider=ai_provider)
-            holder.settings = settings
-            holder.instance.start()
-        return holder.instance
-
-    current()  # start with the server, so questions asked before any phone connects are in the feed
+        """Read the process-owned service; requests never start background workers."""
+        return holder.get()
 
     def ix():
         instance = current()
@@ -190,14 +171,20 @@ def add_routes(app: FastAPI, service: Any, require_auth: Any, *, push_send=None,
 
     @app.put("/api/v1/app/me/push-token")
     def push_token(body: PushTokenBody, device: dict = Depends(device_auth)) -> dict[str, Any]:
-        ix().devices.set_push_token(device, body.push_token)
+        try:
+            ix().devices.set_push_token(device, body.push_token)
+        except PairingError as error:
+            raise HTTPException(status_code=401, detail=str(error)) from None
         instance = ix()
         return {"push_enabled_on_hub": instance.push.enabled, "content": instance.push.content,
                 "note": "Push is off on the hub; the app still syncs while open." if not instance.push.enabled else ""}
 
     @app.put("/api/v1/app/me/voice")
     def voice(body: VoiceBody, device: dict = Depends(device_auth)) -> dict[str, Any]:
-        ix().devices.set_voice(device, body.model_dump())
+        try:
+            ix().devices.set_voice(device, body.model_dump())
+        except PairingError as error:
+            raise HTTPException(status_code=401, detail=str(error)) from None
         return body.model_dump()
 
     # ---- real-time feed -------------------------------------------------------------------------
@@ -209,7 +196,10 @@ def add_routes(app: FastAPI, service: Any, require_auth: Any, *, push_send=None,
         instance = ix()
         if wait > 0:
             instance.outbox.wait(after, min(wait, MAX_WAIT_S))
-        return instance.outbox.since(after)
+        page = instance.outbox.since(after)
+        if not runtime.settings.get("notifications_enabled", True):
+            page["items"] = [item | {"payload": item["payload"] | {"notify": False}} for item in page["items"]]
+        return page
 
     @app.get("/api/v1/app/home")
     def home(device: dict = Depends(device_auth)) -> dict[str, Any]:
@@ -222,7 +212,7 @@ def add_routes(app: FastAPI, service: Any, require_auth: Any, *, push_send=None,
             assessment = b.memory.get_assessment(incident["incident_id"]) if b else None
             return incident | {"assessment": {k: assessment.get(k) for k in ("classification", "summary", "reasons", "recommended_action", "recommended_text",
                                                                                "confidence")} if assessment else None}
-        return {"status_text": reply["text"], "coverage": reply["cards"][0]["coverage"], "open_incidents": [with_assessment(i) for i in open_incidents],
+        return {"confirmed_at_ms": int(time.time() * 1000), "status_text": reply["text"], "coverage": reply["cards"][0]["coverage"], "open_incidents": [with_assessment(i) for i in open_incidents],
                 "recent_incidents": [with_assessment(i) for i in recent], "questions": b.questions("open") if b else [],
                 "expected_visits": b.expected_visits() if b else [], "watches": instance.watches(), "outbox_head": instance.outbox.seq,
                 "settings": runtime.settings}
@@ -480,6 +470,8 @@ def add_routes(app: FastAPI, service: Any, require_auth: Any, *, push_send=None,
                 runtime.update_settings(alert_changes, actor(device))
         except ValueError as error:
             raise HTTPException(status_code=400, detail=str(error)) from None
+        except OSError:
+            raise HTTPException(status_code=503, detail="Could not save alert settings; arm mode and sensitivity remain unchanged. Check storage on the hub.") from None
         return get_settings(device)
 
     @app.get("/api/v1/app/memory")

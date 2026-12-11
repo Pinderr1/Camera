@@ -632,6 +632,8 @@ class GuardianAI:
         deadline = time.monotonic() + self.settings.turn_deadline_s
         final = None
         for round_index in range(self.settings.max_tool_rounds):
+            if self.ix._stopping.is_set():
+                raise _Unusable("the phone service stopped")
             if time.monotonic() > deadline:
                 raise ProviderError("the AI took too long")
             limit = self.usage.check() if round_index else ""
@@ -639,6 +641,8 @@ class GuardianAI:
                 raise _Unusable(limit)
             sent = len(json.dumps(working, default=str)) + len(system)
             reply = provider.complete(system, working, TOOLS)
+            if self.ix._stopping.is_set():
+                raise _Unusable("the phone service stopped")
             self.usage.record(reply.usage, (sent // 4, len(json.dumps(reply.content, default=str)) // 4))
             working.append({"role": "assistant", "content": reply.content})
             if not reply.tool_calls:
@@ -710,6 +714,8 @@ class GuardianAI:
     # ---- tools ------------------------------------------------------------------------------------------------------------
 
     def _call(self, name: str, args: Any, turn: _Turn) -> tuple[Any, bool]:
+        if self.ix._stopping.is_set():
+            return {"error": "the phone service stopped"}, True
         handler = self._handlers.get(name)
         if handler is None:
             return {"error": f"'{name}' is not a Sentinel tool. Rules, alerts, arm mode, cameras, network, drones, recordings, identity and trust "

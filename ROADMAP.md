@@ -1,6 +1,12 @@
 # Sentinel roadmap
 
-Last updated: 2026-10-15. Priority: **a working security brain on real cameras before any drone hardware.** Sentinel runs unattended with honest coverage reporting and self-recovery (Phase 0.9), and its rules are now testable and its incidents explained (Phase 0.10); the next proof is days of continuous operation on real cameras. The detector upgrade raised MOT16-09 person recall from 28% to 74% at 95% precision. The next bottlenecks are crowded and occluded scenes, video decode cost, and the lack of labeled footage from real residential cameras.
+Last updated: 2026-10-27. Priority: **a working security brain on real cameras before any drone hardware.** Sentinel runs unattended with honest coverage reporting and self-recovery (Phase 0.9), and its rules are now testable and its incidents explained (Phase 0.10); the next proof is days of continuous operation on real cameras. The detector upgrade raised MOT16-09 person recall from 28% to 74% at 95% precision. The next bottlenecks are crowded and occluded scenes, video decode cost, and the lack of labeled footage from real residential cameras.
+
+## Audit repairs (2026-10-27)
+
+The eight findings in [the current audit](docs/audit-2026-10-27.md) are fixed: device revocation races, atomic runtime settings, consistent global push muting, process-owned app lifecycle, saturated-queue shutdown, honest push tickets/receipts and health, offline coverage wording, and Windows reliability-smoke cleanup. The same pass fixed Guide initialization races and a Windows test process that could retain its storage lock after its venv launcher was killed.
+
+Validation on the final code: **955 Python tests, 941 passed, 14 SITL-only skips, zero failures/errors**; the original reliability smoke **17/17**; mobile type-checking and **6 mobile tests**; **39 legacy JavaScript tests**. No detection, tracking, rule-evaluation or real-aircraft-command behavior changed. Physical camera/phone trials and the skipped SITL checks remain required validation work.
 
 ## V1 software feature freeze (from 2026-10-15)
 
@@ -27,12 +33,7 @@ V1 software is frozen at the drone-reliability and accessories/FLAME commits of 
 
 ### Known issues and validation still required
 - **Hardware-only scenarios.** Not validated in SITL: `companion_power_loss`, `fc_restart_in_flight`, `camera_latency`.
-- **Flaky AI Guide browser test.** `tests/test_sentinel_assistant_ui.py::test_rule_proposal_cancel_resume_and_delete` fails intermittently, at different steps:
-  - the Guide input is hidden;
-  - the proposal card is empty;
-  - "Cancelled" never appears.
-  
-  One cause is confirmed: the page loads before the test adds a camera, so it may open on Live instead of the Guide. Opening the Guide explicitly did not make it pass, so a re-render of the conversation after a site change is suspected. Not yet classified as a product or test defect.
+- **AI Guide browser initialization (fixed 2026-10-27):** delayed initial status could reset the provider/model selector, and the rule-proposal test could try to type while the first-run page selected Live. Provider controls now wait for status, unsaved edits survive refresh, initial conversation loads are serialized before sending, and the test opens Guide explicitly. All six Guide browser tests pass, including a deliberately held status response.
 - **Drone record recovery buffer.** In memory only: lost on a restart before the database recovers. Holds at most 200 records; retried every 5 s; audit entries are not replayed (`docs/drone-reliability.md` §6).
 - **Wind estimate.** A real Lite reports no in-flight wind estimate until drag coefficients (`EK3_DRAG_*`) are measured for its airframe. Until then the operator's attested wind is the only wind check.
 - **Untested on real hardware:**
@@ -50,7 +51,7 @@ An exception to the freeze that the owner asked for. It is off by default (`inte
 - **Built:** phone pairing (one-time codes, hashed device tokens, immediate revocation); an ordered, deduplicated phone feed with long-poll sync and reconnection; Expo push (off by default, minimal content); a local deterministic Guardian conversation answering from recorded data with sources and stated gaps (status, history with outage caveats, why-alerted, cameras, honest same-vehicle answer, feedback, question answers, follow-up context, personality wording); temporary expected visits (Undo) and watches; owner-confirmed weekly visit preferences; memory review and deletion by category; `/api/v1/app`; the Expo app (`mobile/`: Guardian, Activity, Incident, Settings, notifications with quick replies, optional voice); `scripts/guardian_demo.py`. Brain fixes: the follow-up question when more people arrive than declared, and the owner's answer about an incident outranking an earlier head count.
 - **Tested:** `tests/test_sentinel_interactive.py` (pairing, auth, revocation, feed, push, the end-to-end loop, follow-ups, safety refusals, redaction, settings confirmation, restart, the full API with a LAN host) and `node --test` for the app logic. **Synthetic data only.**
 - **Conversation AI (DeepSeek), 2026-10-18 (owner's request):** `interactive/ai.py`, off by default (`interactive.ai.provider`). Reuses the Guide's DeepSeek provider, key and privacy boundary; grounded read tools, allowlisted actions, answer checks, owner-confirmed notes, proactive coverage and repeated-unusual messages, daily token and spending limits, hourly limit, cache, cool-down, deterministic fallback. Tested with a scripted provider and the real `DeepSeekProvider` over a mocked transport (`tests/test_sentinel_interactive_ai.py`) and `scripts/guardian_demo.py --ai mock`. **Not yet run against the live DeepSeek API; the app's AI changes not yet run on a phone; no streaming (React Native fetch has no streamed bodies without a native module).**
-- **Not built or not verified:** the app has not been installed or run on a phone; voice input needs a development build; there is no language model in the conversation (a provider-backed intent mapper must go through `assistant.privacy`); no accounts (every paired phone is the owner); no live video to the phone; English only.
+- **Not built or not verified:** the app has not been installed or run on a phone; voice input needs a development build; the optional DeepSeek conversation has not been validated on a real phone or live household site; no accounts (every paired phone is the owner); no live video to the phone; English only.
 - **Next:** install the app on one Android phone over the home Wi-Fi or Tailscale against the demo config; then a real-camera pilot with push on and minimal content; then accounts and roles (Phase 2 pilot hardening).
 
 ## Audit fixes F02, F03, F04, F12 (2026-10-17, critical bugs; `docs/audit-2026-10-17.md`)
@@ -89,7 +90,7 @@ Each was reproduced in the source before fixing and has focused regression tests
 An exception to the freeze that the owner asked for. It is off by default (`brain.enabled`) and advisory: alerts, rules and live behaviour are unchanged, and with the brain on the alert decisions are identical (tested). Details: [docs/brain.md](docs/brain.md).
 - **Built:** hardware-independent observation contracts with per-source policies (camera / drone / robot / sensor / phone); incremental routine memory (weekday/weekend × hour, stay lengths, half-life decay, aggregates only); identity evidence fusion (face × signed presence from paired phones; routine never counts); explainable incident assessments (observed vs context, reasons, uncalibrated confidence, one recommended action, the alert policy's actual decision); memory layers in `brain_records` with retention, deletion and DPAPI-encrypted owner text; Phase 2 contracts (questions with quick replies, replies, expected visits, declarations as proposals to confirm, feedback and corrections, conversation history, context for a conversational client, personalities and preferences); `/api/v1/brain` and `brain.*` SSE topics.
 - **Tested:** unit and end-to-end tests through the real tracker, engine, incidents and alert policy (`tests/test_sentinel_brain.py`). **Synthetic data only**: no real household routine, no owner replies, no paired phone.
-- **Not built:** fence peeking and climbing, and window activity (these need pose evidence and labelled footage); face liveness; push delivery of questions and the app (Phase 3); calibrated confidence; member-level routines (owner decision needed); HTTP ingestion for non-camera sources.
+- **Not built:** fence peeking and climbing, and window activity (these need pose evidence and labelled footage); face liveness; real-phone validation of question push and the implemented app; calibrated confidence; member-level routines (owner decision needed); HTTP ingestion for non-camera sources.
 - **Next:** turn it on during the first real-camera pilot and review its assessments against the owner's own outcomes for at least two weeks before any part of it is allowed to influence notifications. That would be a separate owner decision.
 
 ## AI Test Lab, dataset library and training workflow (2026-10-17, owner's request)
@@ -473,7 +474,7 @@ Exit: a non-technical household runs it for 30 days without help.
 
 ## Phase 3: Mobile app
 Exit: an iOS/Android app with push, live view, timeline, and arm/disarm.
-- [ ] React Native/Expo app against `/api/v1`. Phone registration endpoint (`/api/v1/push-clients`; `/api/v1/devices` is the hardware registry) and APNs/FCM relay.
+- [x] React Native/Expo app, device pairing, ordered feed and Expo push under `/api/v1/app` (Interactive Guardian vertical slice above). Physical phone installation and push delivery remain unverified; live video remains planned.
 - [ ] Secure remote connectivity without port-forwarding: VPN-based first, then an optional relay service.
 - [ ] Live view over WebRTC (go2rtc or MediaMTX alongside Sentinel) instead of MJPEG for bandwidth.
 

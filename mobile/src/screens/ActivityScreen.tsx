@@ -5,11 +5,11 @@ import React, { useEffect, useState } from "react";
 import { Image, RefreshControl, ScrollView, View } from "react-native";
 
 import type { HubClient } from "../api";
-import { clock } from "../logic/feed";
+import { clock, coverageView } from "../logic/feed";
 import { Button, Card, CLASSIFICATION_LABEL, classificationColor, Label, styles, useTheme } from "../ui";
 
-export function ActivityScreen({ client, home, reload, openIncident, showCameras }: {
-  client: HubClient; home: any; reload: () => Promise<void>; openIncident: (id: string) => void; showCameras: boolean;
+export function ActivityScreen({ client, home, connected, reload, openIncident, showCameras }: {
+  client: HubClient; home: any; connected: boolean; reload: () => Promise<void>; openIncident: (id: string) => void; showCameras: boolean;
 }) {
   const theme = useTheme();
   const [cameras, setCameras] = useState<any[]>([]);
@@ -29,15 +29,17 @@ export function ActivityScreen({ client, home, reload, openIncident, showCameras
 
   if (!home) return <Card><Label>Connecting to Sentinel…</Label></Card>;
   const coverage = home.coverage || {};
+  const view = coverageView(home, connected);
   const incidents = [...(home.open_incidents || []), ...(home.recent_incidents || []).filter((i: any) => i.status !== "open")].slice(0, 20);
 
   return (
     <ScrollView contentContainerStyle={{ padding: 12 }} refreshControl={<RefreshControl refreshing={refreshing} onRefresh={refresh} />}>
       <Card>
-        <Label bold size={17}>Now</Label>
-        <Label>{home.status_text}</Label>
+        <Label bold size={17}>{view.title}</Label>
+        {view.note ? <Label>{view.note}</Label> : null}
+        <Label>{view.current ? home.status_text : `At the last update: ${home.status_text}`}</Label>
         <Label muted>
-          AI monitoring verified on {Math.max(0, (coverage.monitoring || 0) - (coverage.unverified || 0))} of {coverage.total || 0} cameras · arm mode {home.settings?.arm_mode}
+          {view.current ? "AI monitoring verified" : "Last confirmed AI monitoring"} on {Math.max(0, (coverage.monitoring || 0) - (coverage.unverified || 0))} of {coverage.total || 0} cameras · arm mode {home.settings?.arm_mode}
         </Label>
       </Card>
 
@@ -59,7 +61,7 @@ export function ActivityScreen({ client, home, reload, openIncident, showCameras
           <Label bold size={17}>Cameras</Label>
           {cameras.map((camera) => (
             <View key={camera.camera_id} style={{ marginTop: 10 }}>
-              <Label>{camera.name} · {String(camera.state).replace(/_/g, " ")}{camera.state !== "monitoring" ? " (picture may be old)" : ""}</Label>
+              <Label>{camera.name} · {view.current ? "" : "last confirmed: "}{String(camera.state).replace(/_/g, " ")}{!view.current || camera.state !== "monitoring" ? " (picture may be old)" : ""}</Label>
               <Image key={`${camera.camera_id}-${tick}`} source={client.imageSource(camera.snapshot)} accessibilityLabel={`Latest picture from ${camera.name}`}
                 style={{ width: "100%", aspectRatio: 16 / 9, borderRadius: 8, backgroundColor: theme.border, marginTop: 4 }} />
             </View>

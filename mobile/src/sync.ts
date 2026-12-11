@@ -4,7 +4,7 @@
 // has, so nothing is missed or shown twice. Paused while the app is in the background
 // (push notifications cover that time, when the owner turned push on at the hub).
 
-import { AppState, type AppStateStatus } from "react-native";
+import { AppState } from "react-native";
 
 import { HubClient, Unauthorized } from "./api";
 import { backoffMs, mergePage, type FeedItem, type FeedState } from "./logic/feed";
@@ -16,7 +16,7 @@ export class SyncLoop {
   private state: FeedState = { lastSeq: 0, items: [], needsReload: false };
   private running = false;
   private abort: AbortController | null = null;
-  private appState: AppStateStatus = AppState.currentState;
+  private appState: string | null | undefined = AppState.currentState; // null until React Native knows (RN 0.88 typing)
   private subscription: { remove: () => void } | null = null;
 
   constructor(
@@ -43,6 +43,7 @@ export class SyncLoop {
 
   private async loop(): Promise<void> {
     let failures = 0;
+    let established = false;
     while (this.running) {
       if (this.appState !== "active") {
         await new Promise((resolve) => setTimeout(resolve, 2000));
@@ -50,7 +51,7 @@ export class SyncLoop {
       }
       this.abort = new AbortController();
       try {
-        this.onStatus(failures ? "connecting" : "live");
+        if (failures || !established) this.onStatus("connecting");
         const page = await this.client.sync(this.state.lastSeq, 25, this.abort.signal);
         const before = new Set(this.state.items.map((item) => item.seq));
         this.state = mergePage(this.state, page);
@@ -61,6 +62,7 @@ export class SyncLoop {
           await cacheSet("feed", this.state);
         }
         failures = 0;
+        established = true;
         this.onStatus("live");
       } catch (error) {
         if (error instanceof Unauthorized) {

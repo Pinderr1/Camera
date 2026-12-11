@@ -2,7 +2,7 @@
 // stored conversation (guardian questions included), so they survive app restarts and
 // show on every paired phone.
 
-import React, { useEffect, useRef, useState } from "react";
+import React, { useEffect, useMemo, useRef, useState } from "react";
 import { FlatList, Image, KeyboardAvoidingView, Platform, Pressable, Text, TextInput, View } from "react-native";
 
 import type { HubClient } from "../api";
@@ -27,13 +27,12 @@ export function ChatScreen({ client, refreshKey, openQuestions, voice, openIncid
   const [listening, setListening] = useState(false);
   const [voiceNote, setVoiceNote] = useState("");
   const list = useRef<FlatList<Message>>(null);
-  const rec = useRef(recognizer(voice));
+  const rec = useMemo(() => recognizer(voice), [voice]);
 
   useEffect(() => { void cacheGet<Message[]>("chat", []).then((cached) => cached.length && setMessages(cached)); }, []);
   useEffect(() => {
     client.chatHistory().then((rows) => { setMessages(rows as Message[]); void cacheSet("chat", rows.slice(-100)); }).catch(() => undefined);
   }, [client, refreshKey]);
-  useEffect(() => { rec.current = recognizer(voice); }, [voice]);
 
   async function send(value: string) {
     const clean = stripWakeWord(value);
@@ -71,7 +70,7 @@ export function ChatScreen({ client, refreshKey, openQuestions, voice, openIncid
   }
 
   async function toggleVoice() {
-    const { recognizer: active, reason } = rec.current;
+    const { recognizer: active, reason } = rec;
     if (!active) { setVoiceNote(reason); return; }
     if (listening) { active.stop(); setListening(false); return; }
     const problem = await active.start((heard, final) => { setText(heard); if (final) { setListening(false); void send(heard); } },
@@ -155,7 +154,10 @@ export function ChatScreen({ client, refreshKey, openQuestions, voice, openIncid
         <TextInput value={text} onChangeText={setText} placeholder="Message Sentinel" placeholderTextColor={theme.muted} onSubmitEditing={() => send(text)}
           style={{ flex: 1, borderWidth: 1, borderColor: theme.border, borderRadius: 20, paddingHorizontal: 14, paddingVertical: 10, color: theme.text }}
           accessibilityLabel="Message Sentinel" returnKeyType="send" />
-        <Pressable onPress={toggleVoice} accessibilityLabel={listening ? "Stop listening" : "Speak to Sentinel"} style={{ padding: 10 }}>
+        {/* Without the native recognizer (Expo Go) the button is dimmed and a tap explains why; typing and keyboard dictation still work. */}
+        <Pressable onPress={toggleVoice} accessibilityLabel={listening ? "Stop listening" : "Speak to Sentinel"}
+          accessibilityState={{ disabled: !rec.recognizer }} accessibilityHint={rec.recognizer ? undefined : rec.reason}
+          style={{ padding: 10, opacity: rec.recognizer ? 1 : 0.35 }}>
           <Label bold>{listening ? "■" : "🎤"}</Label>
         </Pressable>
         <Button label="Send" kind="primary" disabled={busy || !text.trim()} onPress={() => send(text)} />
